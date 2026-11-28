@@ -33,6 +33,7 @@ import {
   loadMessengerSession,
   saveMessengerPasswordChange,
   saveMessengerSession,
+  updateMessengerSessionIfCurrent,
 } from "./messengerSession";
 import { messengerLog, messengerRequestId } from "./messengerLogger";
 import { warmMessengerBufferedUploadFiles } from "./messengerMediaUploadWarmup";
@@ -134,6 +135,12 @@ export function isMessengerUploadCancelledError(
  */
 export function isMessengerConnectionError(error: unknown): boolean {
   return !(error instanceof MessengerApiError);
+}
+
+export function isPermanentMessengerSendError(error: unknown): boolean {
+  return error instanceof MessengerApiError &&
+    error.status >= 400 && error.status < 500 &&
+    ![401, 408, 425, 429].includes(error.status);
 }
 
 export function messengerErrorMessage(
@@ -304,13 +311,14 @@ async function refreshMessengerSession(): Promise<MessengerSession> {
           async (signal) =>
             requestMessengerRefresh(session.refresh_token, signal),
         );
-        await saveMessengerSession(refreshed);
+        const saved = await updateMessengerSessionIfCurrent(session, () => refreshed);
+        if (!saved) throw new MessengerApiError("Сессия изменилась", 401, "session_changed");
         messengerLog("info", "connection.token_refresh_completed", { duration_ms: Date.now() - refreshStartedAt });
-        return refreshed;
+        return saved;
       } catch (error) {
         if (error instanceof MessengerApiError) {
           if (shouldClearSessionAfterRefreshError(error)) {
-            await clearMessengerSession();
+            await updateMessengerSessionIfCurrent(session, () => null);
           }
           throw error;
         }

@@ -100,7 +100,6 @@ import {
   markMessengerRoomHistoryComplete,
   removeMessengerOutboxItem,
   removeMessengerOutboxItems,
-  replaceMessengerOutboxItem,
 } from "../../../features/messenger/repository";
 import { messengerRoomInitialSyncPlan } from "../../../features/messenger/roomInitialSyncPolicy";
 import {
@@ -164,7 +163,11 @@ import {
 import {
   prefetchMessengerMedia,
 } from "../../../services/messengerMediaCache";
-import { queueMessengerMediaMessage, retryMessengerMediaMessage, subscribeMessengerMediaOutbox } from "../../../services/messengerMediaOutbox";
+import {
+  discardMessengerMediaMessage,
+  queueMessengerMediaMessage,
+  subscribeMessengerMediaOutbox,
+} from "../../../services/messengerMediaOutbox";
 import { loadMessengerMediaOutbox } from "../../../features/messenger/mediaOutboxRepository";
 import { warmMessengerBufferedUploadFiles } from "../../../services/messengerMediaUploadWarmup";
 import { saveMessengerMediaToDevice } from "../../../services/messengerMediaSave";
@@ -662,7 +665,6 @@ function PendingAttachmentView({
   message: MessengerMessage;
   pending: MessengerPendingAttachment;
 }) {
-  const db = useSQLiteContext();
   const failed = pending.stage === "failed";
   const committed = pending.stage === "committed";
   const [showTransientProgress, setShowTransientProgress] = useState(false);
@@ -737,12 +739,6 @@ function PendingAttachmentView({
           {message.kind === "video" && <Icon name="play-circle" size={44} color={colors.primary} />}
         </View>
       ) : null}
-      {failed && pending.source !== "location" && (
-        <TouchableOpacity accessibilityRole="button" onPress={() => {
-          void retryMessengerMediaMessage(db, message.author.id, message.client_message_id)
-            .catch(error => Alert.alert("Не удалось повторить отправку", messengerErrorMessage(error)));
-        }}><Text style={styles.pendingAttachmentLabel}>Отправить заново</Text></TouchableOpacity>
-      )}
       {!committed && (failed || showTransientProgress) && (
         <View style={styles.pendingAttachmentStatus}>
           {failed ? (
@@ -1467,6 +1463,7 @@ export default function MessengerRoomScreen() {
   const renderedListReady = useRef(false);
   const inputRef = useRef<ForwardRichTextInputHandle>(null);
   const messagesRef = useRef<MessengerMessage[]>([]);
+  const discardedPendingIds = useRef(new Set<string>());
   const roomTypeRef = useRef(roomType);
   const viewableServerMessageIds = useRef<string[]>([]);
   const focusVisibleServerMessageIds = useRef<string[]>([]);
@@ -1972,14 +1969,32 @@ export default function MessengerRoomScreen() {
     roomTypeRef.current = roomType;
   }, [roomType]);
 
-  useEffect(() => subscribeMessengerMediaOutbox(message => {
+  const removePendingMessage = useCallback((clientId: string) => {
+    discardedPendingIds.current.add(clientId);
+    if (followSentMessage.current === clientId) followSentMessage.current = null;
+    setMessages(current => current.filter(message =>
+      !message.pending || message.client_message_id !== clientId,
+    ));
+    setActionMessage(current =>
+      current?.pending && current.client_message_id === clientId ? null : current,
+    );
+  }, []);
+
+  useEffect(() => subscribeMessengerMediaOutbox(event => {
+    const { message } = event;
     if (message.room_id !== roomId || message.author.id !== session?.user.id) return;
+    if (event.type === "discarded") {
+      removePendingMessage(message.client_message_id);
+      if (event.reason) Alert.alert("Не удалось отправить вложение", event.reason);
+      return;
+    }
+    if (message.pending && discardedPendingIds.current.has(message.client_message_id)) return;
     setMessages(current => mergeMessengerMessages(
       message.pending ? current : current.map(item => item.client_message_id === message.client_message_id
         ? { ...item, pending_attachment: null } : item),
       [message], reactionMutationIds.current,
     ));
-  }), [roomId, session?.user.id]);
+  }), [removePendingMessage, roomId, session?.user.id]);
 
   const flushOutbox = useCallback(async () => {
     if (!isAuthenticated) return;
@@ -1990,10 +2005,15 @@ export default function MessengerRoomScreen() {
     () =>
       subscribeMessengerOutbox((event) => {
         if (event.item.room_id !== roomId) return;
+        if (event.type === "discarded") {
+          removePendingMessage(event.item.client_message_id);
+          Alert.alert("Не удалось отправить сообщение", event.message);
+          return;
+        }
         if (event.type === "sending") {
           setMessages((current) =>
             current.map((message) =>
-              message.client_message_id === event.item.client_message_id
+              message.pending && message.client_message_id === event.item.client_message_id
                 ? { ...message, send_error: null }
                 : message,
             ),
@@ -2012,13 +2032,13 @@ export default function MessengerRoomScreen() {
         }
         setMessages((current) =>
           current.map((message) =>
-            message.client_message_id === event.item.client_message_id
-              ? { ...message, pending: true, send_error: event.message }
+            message.pending && message.client_message_id === event.item.client_message_id
+              ? { ...message, send_error: event.message }
               : message,
           ),
         );
       }),
-    [roomId],
+    [removePendingMessage, roomId],
   );
 
   const clearInitialUnreadIfCovered = useCallback(
@@ -2322,12 +2342,20 @@ export default function MessengerRoomScreen() {
                 ),
               ),
             );
-          const local = mergeMessengerMessages(cached, [...pendingMessages,
-            ...mediaPending.map(item => item.accepted ?? item.message)
-              .filter(message => !confirmedClientIds.has(message.client_message_id)),
-          ].sort((a, b) => a.created_at.localeCompare(b.created_at)));
+          const local = mergeMessengerMessages(cached, [
+            ...pendingMessages,
+            ...mediaPending.flatMap(item => {
+              const message = item.accepted ?? (item.state === "failed" ? null : item.message);
+              return message && !confirmedClientIds.has(message.client_message_id) ? [message] : [];
+            }),
+          ]);
           if (local.length) {
-            setMessages(current => mergeMessengerMessages(local, current.filter(message => message.pending)));
+            setMessages(current => mergeMessengerMessages(
+              local.filter(message => !message.pending || !discardedPendingIds.current.has(message.client_message_id)),
+              current.filter(message => message.room_id === roomId && (
+                !message.pending || !discardedPendingIds.current.has(message.client_message_id)
+              )),
+            ));
             setLoading(false);
           }
           initialUnreadExpectedRef.current = expectedUnreadCount > 0;
@@ -4020,11 +4048,11 @@ export default function MessengerRoomScreen() {
     // SQLite is the first async operation. The application worker owns copying,
     // poster creation, upload and retries, including after this room unmounts.
     void queueMessengerMediaMessage(db, optimistic, attachmentDraft.files).catch(error => {
-      const message = messengerErrorMessage(error, "Не удалось сохранить вложение локально");
-      updatePendingAttachment(clientMessageId, item => ({ ...item, send_error: message,
-        pending_attachment: item.pending_attachment ? { ...item.pending_attachment, stage: "failed", label: "Неотправлено" } : null }));
+      removePendingMessage(clientMessageId);
+      setAttachmentDraft(current => current ?? attachmentDraft);
+      Alert.alert("Не удалось сохранить вложение", messengerErrorMessage(error));
     });
-  }, [attachmentDraft, cancelMessageNavigation, db, replyingTo, roomId, sending, session, text, updatePendingAttachment]);
+  }, [attachmentDraft, cancelMessageNavigation, db, removePendingMessage, replyingTo, roomId, sending, session, text]);
 
   const retryFailedMessage = useCallback(
     async (failedMessage: MessengerMessage) => {
@@ -4038,13 +4066,10 @@ export default function MessengerRoomScreen() {
       }
       setShowAllReactions(false);
       setActionMessage(null);
-      const clientMessageId = Crypto.randomUUID();
-      const createdAt = new Date().toISOString();
+      const clientMessageId = failedMessage.client_message_id;
       const replyTarget = failedMessage.reply_to
-        ? (messagesRef.current.find(
-            (message) => message.id === failedMessage.reply_to?.id,
-          ) ?? null)
-        : null;
+        ? messagesRef.current.find(message => message.id === failedMessage.reply_to?.id)
+        : undefined;
 
       if (!failedMessage.pending_attachment) {
         const outboxItem: MessengerOutboxItem = {
@@ -4052,34 +4077,13 @@ export default function MessengerRoomScreen() {
           room_id: roomId,
           text: failedMessage.text,
           reply_to_message_id: failedMessage.reply_to?.id ?? null,
-          created_at: createdAt,
+          created_at: failedMessage.created_at,
           attempts: 0,
           last_error: null,
         };
         try {
-          await replaceMessengerOutboxItem(
-            db,
-            failedMessage.client_message_id,
-            outboxItem,
-          );
-          const optimistic = pendingMessengerMessage(
-            outboxItem,
-            session.user,
-            replyTarget ?? undefined,
-          );
-          optimistic.reply_to = failedMessage.reply_to;
-          setMessages((current) =>
-            mergeMessengerMessages(
-              current.filter(
-                (message) =>
-                  message.client_message_id !== failedMessage.client_message_id,
-              ),
-              [optimistic],
-            ),
-          );
-          nearLatest.current = true;
-          scrollToLatest(true);
-          void flushOutbox().catch((error) => {
+          await enqueueMessengerText(db, outboxItem);
+          void flushOutbox().catch(error => {
             messengerLog("debug", "room.outbox.retry_deferred", {
               room_id: roomId,
               message: messengerErrorMessage(error),
@@ -4097,6 +4101,7 @@ export default function MessengerRoomScreen() {
       const pending = failedMessage.pending_attachment;
       if (pending.source === "location") {
         if (!failedMessage.location) {
+          removePendingMessage(clientMessageId);
           Alert.alert(
             "Не удалось повторить отправку",
             "Координаты больше недоступны. Отправьте геопозицию заново.",
@@ -4111,6 +4116,7 @@ export default function MessengerRoomScreen() {
           session.user,
           replyTarget ?? undefined,
         );
+        optimistic.created_at = failedMessage.created_at;
         optimistic.location = failedMessage.location;
         optimistic.reply_to = failedMessage.reply_to;
         optimistic.pending_attachment = optimistic.pending_attachment
@@ -4130,8 +4136,6 @@ export default function MessengerRoomScreen() {
             [optimistic],
           ),
         );
-        nearLatest.current = true;
-        scrollToLatest(true);
         try {
           const result = await sendMessengerLocation(
             roomId,
@@ -4163,15 +4167,13 @@ export default function MessengerRoomScreen() {
       }
 
       try {
-        cancelMessageNavigation();
-        followSentMessage.current = failedMessage.client_message_id;
-        nearLatest.current = true;
-        await retryMessengerMediaMessage(db, session.user.id, failedMessage.client_message_id);
+        await discardMessengerMediaMessage(db, failedMessage);
+        removePendingMessage(clientMessageId);
       } catch (error) {
-        Alert.alert("Не удалось повторить отправку", messengerErrorMessage(error));
+        Alert.alert("Не удалось удалить вложение из очереди", messengerErrorMessage(error));
       }
     },
-    [cancelMessageNavigation, db, flushOutbox, roomId, scrollToLatest, sending, session, storeSentMessage, updatePendingAttachment],
+    [db, flushOutbox, removePendingMessage, roomId, sending, session, storeSentMessage, updatePendingAttachment],
   );
 
   const requestFailedMessageCancellation = useCallback(
@@ -4191,16 +4193,12 @@ export default function MessengerRoomScreen() {
                 text: "Отменить отправку",
                 style: "destructive",
                 onPress: () => {
-                  void removeMessengerOutboxItem(db, message.client_message_id)
-                    .then(() =>
-                      setMessages((current) =>
-                        current.filter(
-                          (item) =>
-                            item.client_message_id !==
-                            message.client_message_id,
-                        ),
-                      ),
-                    )
+                  const attachment = message.pending_attachment;
+                  const cancel = attachment && attachment.source !== "location"
+                    ? discardMessengerMediaMessage(db, message)
+                    : removeMessengerOutboxItem(db, message.client_message_id);
+                  void cancel
+                    .then(() => removePendingMessage(message.client_message_id))
                     .catch((error) =>
                       Alert.alert(
                         "Не удалось отменить отправку",
@@ -4217,7 +4215,7 @@ export default function MessengerRoomScreen() {
         Platform.OS === "ios" ? 500 : 120,
       );
     },
-    [db],
+    [db, removePendingMessage],
   );
 
   const send = () => {

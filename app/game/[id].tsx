@@ -2,6 +2,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   AppState,
   View,
   Text,
@@ -14,8 +15,11 @@ import {
   Animated,
   LayoutChangeEvent,
   Modal,
+  Platform,
   Share,
 } from 'react-native';
+import { FontAwesome } from '@expo/vector-icons';
+import { requireOptionalNativeModule } from 'expo';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import * as Notifications from 'expo-notifications';
@@ -60,7 +64,7 @@ const isVKVideoHost = (hostname: string): boolean => {
   );
 };
 
-const parseVKVideoUrl = (url: string): { ownerId: string; videoId: string } | null => {
+const parseVKVideoUrl = (url: string): { ownerId: string; videoId: string; live: boolean } | null => {
   try {
     const parsedUrl = new URL(url.trim().replace(/&amp;/g, '&'));
     if (!isVKVideoHost(parsedUrl.hostname)) return null;
@@ -69,7 +73,7 @@ const parseVKVideoUrl = (url: string): { ownerId: string; videoId: string } | nu
       const ownerId = parsedUrl.searchParams.get('oid');
       const videoId = parsedUrl.searchParams.get('id');
       if (ownerId && videoId && /^-?\d+$/.test(ownerId) && /^\d+$/.test(videoId)) {
-        return { ownerId, videoId };
+        return { ownerId, videoId, live: false };
       }
       return null;
     }
@@ -81,12 +85,40 @@ const parseVKVideoUrl = (url: string): { ownerId: string; videoId: string } | nu
       VK_VIDEO_ID_PATTERN
     );
     if (videoMatch) {
-      return { ownerId: videoMatch[1], videoId: videoMatch[2] };
+      return { ownerId: videoMatch[1], videoId: videoMatch[2], live: /^live/i.test(videoMatch[0]) };
     }
     return null;
   } catch (error) {
     console.error('Error parsing VK video URL:', error);
     return null;
+  }
+};
+
+const getVKWatchUrl = (source: string): string | null => {
+  const video = parseVKVideoUrl(source);
+  if (!video) return null;
+  const sourceUrl = new URL(source.replace(/&amp;/g, '&'));
+  const watchUrl = new URL(`https://vkvideo.ru/${video.live ? 'live' : 'video'}${video.ownerId}_${video.videoId}`);
+  for (const parameter of ['hash', 'list', 't']) {
+    const value = sourceUrl.searchParams.get(parameter);
+    if (value) watchUrl.searchParams.set(parameter, value);
+  }
+  return watchUrl.toString();
+};
+
+const openVKVideo = async (url: string): Promise<void> => {
+  try {
+    if (Platform.OS === 'android') {
+      try {
+        const vkVideo = requireOptionalNativeModule<{ open(url: string): Promise<boolean> }>('ForwardVKVideo');
+        if (await vkVideo?.open(url)) return;
+      } catch {
+        // The same app link also opens in the browser when VK Video is absent.
+      }
+    }
+    await Linking.openURL(url);
+  } catch {
+    Alert.alert('Не удалось открыть VK Видео');
   }
 };
 
@@ -1010,6 +1042,7 @@ export default function GameDetailsScreen() {
   const awayOutcomeText = matchPhase === 'finished' ? extractOutcome(awayOutcome) : '';
   const venueData = venueId ? getVenueById(venueId) : null;
   const gameVideoUrl = sp_video?.trim() || '';
+  const vkWatchUrl = gameVideoUrl ? getVKWatchUrl(gameVideoUrl) : null;
   const shareGameVideo = async () => {
     if (!gameVideoUrl) return;
     const description = (
@@ -1269,18 +1302,28 @@ export default function GameDetailsScreen() {
                 </View>
               )}
             </View>
-            <TouchableOpacity
-              accessibilityLabel="Поделиться прямой ссылкой на видео игры"
-              accessibilityRole="button"
-              activeOpacity={0.68}
-              onPress={() => void shareGameVideo()}
-              style={styles.videoShareButton}
-            >
-              <Text style={styles.videoShareText}>
-                Поделиться прямой ссылкой на видео игры
-              </Text>
-              <Icon name="share-social-outline" size={22} color={colors.primary} />
-            </TouchableOpacity>
+            <View style={styles.videoActions}>
+              {vkWatchUrl && (
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  activeOpacity={0.68}
+                  onPress={() => void openVKVideo(vkWatchUrl)}
+                  style={[styles.videoAction, styles.videoActionColumn]}
+                >
+                  <FontAwesome name="vk" size={21} color="#0077FF" />
+                  <Text style={styles.videoActionText}>Открыть в VK Видео</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                accessibilityRole="button"
+                activeOpacity={0.68}
+                onPress={() => void shareGameVideo()}
+                style={[styles.videoAction, vkWatchUrl ? styles.videoActionColumn : null]}
+              >
+                <Icon name="share-social-outline" size={20} color={colors.primary} />
+                <Text style={styles.videoActionText}>Поделиться ссылкой на игру</Text>
+              </TouchableOpacity>
+            </View>
           </View>
         )}
 
@@ -1485,20 +1528,25 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     elevation: 4,
   },
-  videoShareButton: {
-    minHeight: 44,
+  videoActions: {
     marginTop: 10,
     flexDirection: 'row',
-    alignItems: 'center',
     justifyContent: 'flex-end',
-    gap: 8,
+    gap: 12,
   },
-  videoShareText: {
+  videoAction: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  videoActionColumn: { flex: 1 },
+  videoActionText: {
     flexShrink: 1,
     color: colors.primary,
     fontSize: 14,
     fontWeight: '600',
-    textAlign: 'right',
   },
   webview: { flex: 1, backgroundColor: '#000', borderRadius: 12 },
   webviewHidden: { opacity: 0 },

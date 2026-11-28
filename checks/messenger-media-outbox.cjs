@@ -20,7 +20,7 @@ function compile(file, mocks) {
 }
 function environment() {
   let now = 1000, session = { user }, transport = async () => { throw Error('network'); };
-  let cacheFails = 0, nextTimer = 0;
+  let cacheFails = 0, nextTimer = 0, missingFile = false;
   const timers = new Map(), calls = [], events = [], order = [];
   const sql = new DatabaseSync(':memory:');
   sql.exec('CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE messenger_messages (client_message_id TEXT PRIMARY KEY, raw_json TEXT); PRAGMA user_version = 12;');
@@ -38,6 +38,7 @@ function environment() {
   });
   class ApiError extends Error { constructor(status) { super('HTTP ' + status); this.status = status; } }
   class Cancelled extends Error {}
+  class MissingFile extends Error {}
   function makeService() {
     const service = compile('services/messengerMediaOutbox.ts', {
       '../features/messenger/mediaOutboxRepository': repo,
@@ -46,7 +47,7 @@ function environment() {
         order.push('cache');
         await db.runAsync('INSERT OR REPLACE INTO messenger_messages VALUES (?, ?)', message.client_message_id, JSON.stringify(message));
       } },
-      './messengerApi': { MessengerApiError: ApiError, isMessengerUploadCancelledError: e => e instanceof Cancelled,
+      './messengerApi': { isPermanentMessengerSendError: e => e instanceof ApiError && e.status === 413, isMessengerUploadCancelledError: e => e instanceof Cancelled,
         messengerErrorMessage: e => e.message, sendMessengerMedia: async (...args) => {
           order.push('network'); calls.push({ id: args[1], at: now, files: args[2] }); return transport(...args);
         } },
@@ -55,9 +56,11 @@ function environment() {
       './messengerMediaCache': { beginLocalMessengerMediaUpload: () => {}, endLocalMessengerMediaUpload: () => {}, seedMessengerMediaCache: async () => { order.push('seed'); } },
       './messengerMediaUploadManager': { runManagedMessengerMediaUpload: async options => options.run(new AbortController().signal) },
       './messengerMediaOutboxFiles': {
+        MessengerMediaFileMissingError: MissingFile,
         retainMessengerMediaFiles: async (id, items) => {
           assert.equal((await repo.loadMessengerMediaOutbox(db, user.id)).filter(j => j.message.client_message_id === id).length, 1,
             'full SQL message must exist before copying or networking');
+          if (missingFile) throw new MissingFile('Missing local file');
           order.push('retain'); return items.map(file => ({ ...file, uri: 'file:///documents/' + id + '/video.mp4' }));
         },
         createMessengerMediaPosters: async items => items.map(file => ({ ...file, thumbnail_uri: file.uri + '.jpg' })),
@@ -68,7 +71,7 @@ function environment() {
         setTimeout: (fn, delay) => { const id = ++nextTimer; timers.set(id, { at: now + delay, fn }); return id; },
         clearTimeout: id => timers.delete(id) },
     });
-    service.subscribeMessengerMediaOutbox(message => events.push(message));
+    service.subscribeMessengerMediaOutbox(event => events.push(event));
     return service;
   }
   const pending = id => feed.pendingMessengerAttachmentMessage('room', id, 'library', 'caption', user, undefined, files);
@@ -81,7 +84,7 @@ function environment() {
     await drain();
   };
   return { db, repo, sql, calls, events, order, pending, accepted, makeService, drain, advance, ApiError,
-    transport: fn => { transport = fn; }, session: value => { session = value; }, cacheFails: n => { cacheFails = n; } };
+    transport: fn => { transport = fn; }, session: value => { session = value; }, cacheFails: n => { cacheFails = n; }, missingFile: () => { missingFile = true; } };
 }
 (async () => {
   // Durable first, screen unsubscription never cancels upload, single-flight across all triggers.
@@ -103,7 +106,7 @@ function environment() {
     assert(e.order.indexOf('seed') < e.order.indexOf('cache'));
     assert(e.order.indexOf('cache') < e.order.indexOf('release'));
   }
-  // Exact retry budget and intervals. Reconnection triggers cannot bypass backoff or final failure.
+  // Reconnection triggers respect backoff; a prolonged outage keeps the send recoverable.
   {
     const e = environment(), s = e.makeService();
     await s.queueMessengerMediaMessage(e.db, e.pending('retry'), files); await e.drain();
@@ -117,13 +120,13 @@ function environment() {
     }
     assert.equal(e.calls.length, 5);
     assert.deepEqual(e.calls.map(c => c.at), [1000, 4000, 7000, 10000, 13000]);
-    const [failed] = await e.repo.loadMessengerMediaOutbox(e.db, user.id);
-    assert.equal(failed.state, 'failed'); assert.equal(failed.message.pending_attachment.label, 'Неотправлено');
-    for (let i = 0; i < 3; i++) { s.requestMessengerMediaOutboxFlush(e.db, user.id); await e.advance(3000); }
-    assert.equal(e.calls.length, 5);
+    const [retry] = await e.repo.loadMessengerMediaOutbox(e.db, user.id);
+    assert.equal(retry.state, 'retry'); assert.equal(retry.message.send_error, null);
+    s.requestMessengerMediaOutboxFlush(e.db, user.id);
+    await e.advance(59999); assert.equal(e.calls.length, 5);
     e.transport(async () => ({ message: e.accepted('retry'), created: false }));
-    await s.retryMessengerMediaMessage(e.db, user.id, 'retry'); await e.drain();
-    assert.equal(e.calls.length, 6); assert(e.calls.every(c => c.id === 'retry'), 'manual retry preserves server idempotency key');
+    await e.advance(1);
+    assert.equal(e.calls.length, 6); assert(e.calls.every(c => c.id === 'retry'), 'retry preserves server idempotency key');
   }
   // Process restart reconstructs SQLite jobs and backoff, without a mounted room.
   {
@@ -136,7 +139,7 @@ function environment() {
     assert.equal((await e.repo.loadMessengerMediaOutbox(e.db, user.id)).length, 0);
   }
   // A process killed inside its third attempt resumes that attempt, preserving
-  // the two remaining retries rather than charging an unobserved failure.
+  // the same idempotency key and short retry schedule.
   {
     const e = environment(), s = e.makeService();
     await e.repo.enqueueMessengerMedia(e.db, e.pending('interrupted'), files);
@@ -147,7 +150,7 @@ function environment() {
     assert.equal((await e.repo.loadMessengerMediaOutbox(e.db, user.id))[0].attempts, 3);
     await e.advance(3000); await e.advance(3000);
     assert.equal(e.calls.length, 3);
-    assert.equal((await e.repo.loadMessengerMediaOutbox(e.db, user.id))[0].state, 'failed');
+    assert.equal((await e.repo.loadMessengerMediaOutbox(e.db, user.id))[0].state, 'retry');
   }
   // An accepted network request followed by a cache failure must not upload again.
   {
@@ -163,9 +166,27 @@ function environment() {
     const e = environment(), s = e.makeService(); e.transport(async () => { throw new e.ApiError(413); });
     await s.queueMessengerMediaMessage(e.db, e.pending('invalid'), files); await e.drain(); await e.advance(15000);
     assert.equal(e.calls.length, 1);
+    assert.equal((await e.repo.loadMessengerMediaOutbox(e.db, user.id)).length, 0);
+    assert(e.events.some(event => event.type === 'discarded' && event.message.client_message_id === 'invalid'));
     e.session({ user: { id: 'other' } });
     await s.queueMessengerMediaMessage(e.db, e.pending('private'), files); await e.drain();
     assert.equal(e.calls.length, 1);
+  }
+  // Old failed jobs and missing picker files leave neither a queued row nor a chat bubble.
+  {
+    const e = environment(), s = e.makeService();
+    await e.repo.enqueueMessengerMedia(e.db, e.pending('legacy'), files);
+    const [legacy] = await e.repo.loadMessengerMediaOutbox(e.db, user.id);
+    legacy.state = 'failed';
+    await e.repo.saveMessengerMediaOutboxItem(e.db, legacy);
+    e.missingFile();
+    await s.queueMessengerMediaMessage(e.db, e.pending('missing'), files);
+    await e.drain();
+    assert.equal(e.calls.length, 0);
+    assert.equal((await e.repo.loadMessengerMediaOutbox(e.db, user.id)).length, 0);
+    assert.deepEqual(e.events.filter(event => event.type === 'discarded').map(event =>
+      event.message.client_message_id).sort(), ['legacy', 'missing']);
+    assert.equal(e.order.filter(step => step === 'release').length, 2);
   }
   // A backoff in one room does not block a newly queued message in another.
   {
@@ -185,13 +206,20 @@ function environment() {
     stop(); e.session({ user: { id: 'another' } });
     finish({ message: e.accepted('logout'), created: true }); await e.drain();
     assert.equal(await e.repo.findAcceptedMessengerMedia(e.db, 'logout'), null);
-    assert.equal(e.events.filter(m => !m.pending).length, 0);
+    assert.equal(e.events.filter(event => event.type === 'message' && !event.message.pending).length, 0);
   }
   // SQL/progress racing with realtime never resurrects a pending/failed bubble or duplicates it.
   {
     const e = environment();
     const merged = feed.mergeMessengerMessages([e.accepted('merge')], [e.pending('merge')]);
     assert.equal(merged.length, 1); assert.equal(merged[0].pending, false);
+    const old = { ...e.pending('old'), created_at: '2026-10-03T20:04:00Z' };
+    const newer = { ...e.accepted('newer'), sequence: '60', created_at: '2026-11-28T20:04:00Z' };
+    const ordered = feed.mergeMessengerMessages([newer], [old]);
+    assert.deepEqual(Array.from(ordered, message => message.client_message_id), ['old', 'newer']);
+    const lateAck = { ...e.accepted('old'), sequence: '61', created_at: newer.created_at };
+    assert.deepEqual(Array.from(feed.mergeMessengerMessages(ordered, [lateAck]), message =>
+      message.client_message_id), ['newer', 'old']);
   }
   console.log('Durable media outbox: real SQLite, immediate persistence, unmounted room, posters, retry budget/backoff, restart, account isolation, idempotency and cache recovery passed.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

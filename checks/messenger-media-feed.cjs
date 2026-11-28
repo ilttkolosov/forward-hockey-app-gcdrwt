@@ -71,10 +71,19 @@ let pendingRows = [{ id: 'pending-id', client_message_id: 'id', pending: true, d
   media_items: [], pending_attachment: { stage: 'uploading', local_uri: 'file:///outbox/video.mp4' } }];
 const receive = execute(locate(n => ts.isCallExpression(n) && n.expression.getText(file) === 'subscribeMessengerMediaOutbox').arguments[0], {
   roomId: 'room', session: { user: { id: 'me' } }, reactionMutationIds: { current: new Set() },
+  discardedPendingIds: { current: new Set() }, removePendingMessage: id => {
+    pendingRows = pendingRows.filter(row => !row.pending || row.client_message_id !== id);
+  },
   setMessages: fn => { pendingRows = fn(pendingRows); }, mergeMessengerMessages: feedExports.mergeMessengerMessages,
 });
-receive({ id: 'server-id', client_message_id: 'id', room_id: 'room', author: { id: 'me' },
-  pending: false, delivery, reactions: [], media_items: [{ id: 'video' }] });
+receive({ type: 'message', message: {
+  id: 'server-id', client_message_id: 'id', room_id: 'room', author: { id: 'me' },
+  pending: false, delivery, reactions: [], media_items: [{ id: 'video' }],
+} });
 assert.equal(pendingRows.length, 1);
 assert.equal(pendingRows[0].pending_attachment, null, 'cache-ready media must replace the soon-to-be-released upload preview');
+const failedRow = { room_id: 'room', author: { id: 'me' }, pending: true, client_message_id: 'missing' };
+pendingRows.push(failedRow);
+receive({ type: 'discarded', message: failedRow });
+assert.deepEqual(Array.from(pendingRows, row => row.client_message_id), ['id'], 'cleaning a dead attachment leaves the confirmed message');
 console.log('Actual room handlers: immediate bubble, stable ID, last-row follow after media/viewport growth, native anchor exclusion and manual scrolling passed.');

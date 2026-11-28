@@ -8,6 +8,7 @@ import {
 } from '../features/messenger/repository';
 import {
   isMessengerConnectionError,
+  isPermanentMessengerSendError,
   messengerErrorMessage,
   sendMessengerText,
 } from './messengerApi';
@@ -22,7 +23,8 @@ export type MessengerOutboxEvent =
       message: MessengerMessage;
       created: boolean;
     }
-  | { type: 'failed'; item: MessengerOutboxItem; error: unknown; message: string };
+  | { type: 'failed'; item: MessengerOutboxItem; error: unknown; message: string }
+  | { type: 'discarded'; item: MessengerOutboxItem; message: string };
 
 type MessengerOutboxListener = (event: MessengerOutboxEvent) => void;
 
@@ -137,9 +139,14 @@ async function flushPass(db: SQLiteDatabase): Promise<MessengerOutboxPassResult>
         created: result.created,
       });
     } catch (error) {
+      const message = messengerErrorMessage(error, 'Не удалось отправить сообщение');
+      if (isPermanentMessengerSendError(error)) {
+        await removeMessengerOutboxItem(db, item.client_message_id);
+        emit({ type: 'discarded', item, message });
+        continue;
+      }
       await markMessengerOutboxFailure(db, item.client_message_id, error);
       firstError ??= error;
-      const message = messengerErrorMessage(error, 'Не удалось отправить сообщение');
       emit({ type: 'failed', item, error, message });
       messengerLog('warn', 'outbox.item.failed', {
         room_id: item.room_id,

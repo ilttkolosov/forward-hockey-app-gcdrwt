@@ -54,10 +54,11 @@ export async function saveMessengerMediaOutboxItem(db: SQLiteDatabase, item: Mes
   ));
   return result.changes > 0;
 }
-export async function removeMessengerMediaOutboxItem(db: SQLiteDatabase, userId: string, clientId: string): Promise<void> {
-  await enqueueDatabaseWrite(() => db.runAsync(
-    "DELETE FROM messenger_media_outbox WHERE user_id = ? AND client_message_id = ?", userId, clientId,
+export async function removeMessengerMediaOutboxItem(db: SQLiteDatabase, userId: string, clientId: string, pendingOnly = false): Promise<boolean> {
+  const result = await enqueueDatabaseWrite(() => db.runAsync(
+    `DELETE FROM messenger_media_outbox WHERE user_id = ? AND client_message_id = ?${pendingOnly ? " AND accepted_json IS NULL" : ""}`, userId, clientId,
   ));
+  return result.changes > 0;
 }
 export async function findAcceptedMessengerMedia(db: SQLiteDatabase, clientId: string): Promise<MessengerMessage | null> {
   const row = await db.getFirstAsync<{ raw_json: string }>(
