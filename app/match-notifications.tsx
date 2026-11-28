@@ -8,9 +8,9 @@ import {
   getMatchPushSettings,
   loadMatchPushTeams,
   saveMatchPushSelection,
-  type MatchPushSelection,
   type MatchPushTeam,
 } from '../services/matchPush';
+import { defaultMatchPushSelection, FORWARD_TEAM, type MatchPushDepth, type MatchPushSelection } from '../services/matchPushPreferences';
 import { useStartupFeature } from '../services/startupConfigRuntime';
 import { buttonStyles, colors, commonStyles } from '../styles/commonStyles';
 
@@ -20,12 +20,46 @@ const options = [
   { mode: 'teams', label: 'Выбранные команды' },
 ] as const;
 
+const depthOptions: { value: MatchPushDepth; label: string; summary: string }[] = [
+  { value: 'result', label: 'Только результат матча', summary: 'Одно уведомление после финала' },
+  { value: 'score', label: 'Изменение счёта матча', summary: 'Начало, финал и голы с авторами и ассистентами' },
+  { value: 'all', label: 'Все события матча', summary: 'Также удаления, смены вратарей, тайм-ауты и другие события протокола' },
+];
+
+function DepthOptions({ title, value, onChange, disabled }: {
+  title: string;
+  value: MatchPushDepth;
+  onChange: (value: MatchPushDepth) => void;
+  disabled: boolean;
+}) {
+  return (
+    <View style={styles.card}>
+      <Text accessibilityRole="header" style={styles.sectionTitle}>{title}</Text>
+      {depthOptions.map(option => {
+        const checked = value === option.value;
+        return (
+          <Pressable key={option.value} accessibilityRole="radio" accessibilityState={{ checked, disabled }}
+            disabled={disabled} onPress={() => onChange(option.value)} style={styles.row}>
+            <View style={styles.optionText}>
+              <Text style={styles.label}>{option.label}</Text>
+              <Text style={styles.optionSummary}>{option.summary}</Text>
+            </View>
+            <Icon name={checked ? 'radio-button-on' : 'radio-button-off'} size={22} color={colors.primary} />
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
 export default function MatchNotificationsScreen() {
   const router = useRouter();
   const bottomInset = usePersistentBottomNavigationInset();
   const pushEnabled = useStartupFeature('push_notifications');
   const [mode, setMode] = useState<MatchPushSelection['mode']>('forward');
   const [teamIds, setTeamIds] = useState<string[]>([]);
+  const [forwardDepth, setForwardDepth] = useState(defaultMatchPushSelection.forwardDepth);
+  const [otherDepth, setOtherDepth] = useState(defaultMatchPushSelection.otherDepth);
   const [teams, setTeams] = useState<MatchPushTeam[] | null>(null);
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
@@ -40,6 +74,8 @@ export default function MatchNotificationsScreen() {
       setEnabled(settings.enabled);
       setMode(settings.selection.mode);
       setTeamIds(settings.selection.mode === 'teams' ? settings.selection.teamIds : []);
+      setForwardDepth(settings.selection.forwardDepth);
+      setOtherDepth(settings.selection.otherDepth);
     }).catch(() => {
       if (active) setError('Не удалось загрузить подписку на матчи.');
     }).finally(() => {
@@ -57,7 +93,8 @@ export default function MatchNotificationsScreen() {
     if (!pushEnabled || enabled === null || saving) return;
     setSaving(true);
     setError('');
-    const selection: MatchPushSelection = mode === 'teams' ? { mode, teamIds } : { mode };
+    const depth = { forwardDepth, otherDepth };
+    const selection: MatchPushSelection = mode === 'teams' ? { mode, teamIds, ...depth } : { mode, ...depth };
     try {
       await saveMatchPushSelection(selection, enabled);
       router.back();
@@ -73,6 +110,8 @@ export default function MatchNotificationsScreen() {
 
   const canEdit = pushEnabled && enabled !== null && !saving;
   const canSave = canEdit && (mode !== 'teams' || teamIds.length > 0);
+  const includesForward = mode !== 'teams' || teamIds.includes(FORWARD_TEAM);
+  const includesOther = mode === 'all' || (mode === 'teams' && teamIds.some(id => id !== FORWARD_TEAM));
   const unavailableTeams = teams?.length
     ? teamIds.filter(id => !teams.some(team => team.id === id))
     : [];
@@ -124,6 +163,12 @@ export default function MatchNotificationsScreen() {
                 )}
               </View>
             )}
+            {includesForward && (
+              <DepthOptions title="Матчи «Динамо-Форварда»" value={forwardDepth} onChange={setForwardDepth} disabled={!canEdit} />
+            )}
+            {includesOther && (
+              <DepthOptions title="Матчи остальных команд" value={otherDepth} onChange={setOtherDepth} disabled={!canEdit} />
+            )}
           </>
         )}
         {error !== '' && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
@@ -154,6 +199,9 @@ const styles = StyleSheet.create({
   card: { borderRadius: 12, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 12 },
   row: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8, minHeight: 52, paddingVertical: 8 },
   label: { fontSize: 16, color: colors.text, flexShrink: 1 },
+  sectionTitle: { fontSize: 17, fontWeight: '700', color: colors.text, paddingTop: 12, paddingBottom: 4 },
+  optionText: { flex: 1, gap: 3 },
+  optionSummary: { fontSize: 13, lineHeight: 18, color: colors.textSecondary },
   note: { fontSize: 14, lineHeight: 20, color: colors.textSecondary, paddingVertical: 8 },
   error: { fontSize: 14, lineHeight: 20, color: colors.error },
   disabled: { opacity: 0.45 },
