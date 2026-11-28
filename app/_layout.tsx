@@ -33,7 +33,6 @@ import {
   synchronizeTournamentConfigs,
 } from '../services/tournamentsApi';
 import { getGames } from '../data/gameData';
-import type { Player } from '../types';
 import {
   initAnalytics,
   reportAnalyticsError,
@@ -431,9 +430,7 @@ function RootLayoutContent() {
     setDynamicStatus('Подготовка данных...');
     setProgress(0);
     const afterStartupTasks: (() => void)[] = [];
-    // Decode the bundled chat wallpaper while the splash screen is visible.
-    // Opening a room must never be the first consumer of this UI asset.
-    const messengerUiAssetsPromise = warmMessengerUiAssets();
+    afterStartupTasks.push(() => { void warmMessengerUiAssets(); });
 
     // === Отслеживаем загрузку предстоящих игр ===
     let upcomingGamesPromise: Promise<void> | null = null;
@@ -455,30 +452,28 @@ function RootLayoutContent() {
             `Предстоящие игры: локально доступно ${localGames.length}, `
             + `${elapsedMilliseconds(startedAt)} мс`
           );
-
-          const refreshStartedAt = Date.now();
-          initializationLog('Предстоящие игры: сетевое обновление отложено до готовности интерфейса');
-          upcomingGamesRefreshPromise = waitForAppInteractive()
-            .then(() => pause(1_400))
-            .then(() => refreshUpcomingGamesMasterDataIfStale())
-            .then(games => {
-              initializationLog(
-                `Предстоящие игры: цикл сетевого обновления завершён; доступно ${games.length}, `
-                + `${elapsedMilliseconds(refreshStartedAt)} мс`
-              );
-            })
-            .catch(error => {
-              console.warn(
-                `[Инициализация] Предстоящие игры: фоновое обновление завершилось с ошибкой через `
-                + `${elapsedMilliseconds(refreshStartedAt)} мс:`,
-                error
-              );
-            });
         } catch (error) {
           console.warn('[Инициализация] Предстоящие игры: локальная подготовка не выполнена:', error);
-        } finally {
-          upcomingGamesFinished = true;
         }
+        upcomingGamesFinished = true;
+        const refreshStartedAt = Date.now();
+        initializationLog('Предстоящие игры: сетевое обновление отложено до готовности интерфейса');
+        upcomingGamesRefreshPromise = waitForAppInteractive()
+          .then(() => pause(1_400))
+          .then(() => refreshUpcomingGamesMasterDataIfStale())
+          .then(games => {
+            initializationLog(
+              `Предстоящие игры: цикл сетевого обновления завершён; доступно ${games.length}, `
+              + `${elapsedMilliseconds(refreshStartedAt)} мс`
+            );
+          })
+          .catch(error => {
+            console.warn(
+              `[Инициализация] Предстоящие игры: фоновое обновление завершилось с ошибкой через `
+              + `${elapsedMilliseconds(refreshStartedAt)} мс:`,
+              error
+            );
+          });
       })();
     };
 
@@ -622,66 +617,40 @@ function RootLayoutContent() {
         initializationLog('Предстоящие игры уже загружаются параллельно с локальной подготовкой');
       }
 
-      // === 5. Игроки ===
-      setInitializationMessage('Подготовка игроков и фотографий...');
-      setProgress(55);
-      const playersStartedAt = Date.now();
-      const playersVersion = getConfiguredReferenceVersion(config, 'players');
-      initializationLog(`Игроки: подготовка версии ${playersVersion}`);
-      let playersList: Player[] = [];
-      let localPlayersVersion = await getReferenceVersion('players');
-      try {
-        playersList = await playerDownloadService.initializeFromDatabase(
-          playersVersion,
-          false,
-          (stage, message) => setDynamicStatus(message || stage)
-        );
-      } catch (error) {
-        if (canUseNetwork) {
-          // A first installation with no local roster has no usable fallback,
-          // so this one exceptional case is prepared before rendering.
-          playersList = await playerDownloadService.initializeFromDatabase(
-            playersVersion,
-            true,
-            (stage, message) => setDynamicStatus(message || stage)
-          );
-          localPlayersVersion = playersVersion;
-        } else {
-          playersList = await playerDownloadService.getPlayersFromStorage();
-          if (playersList.length === 0) throw error;
-          dataAvailability.markCachedDataUsed('Не удалось обновить данные игроков');
-          console.warn('[Инициализация] Игроки: использован предыдущий локальный набор:', error);
-        }
-      }
-      localPlayersVersion = await getReferenceVersion('players') || localPlayersVersion;
-      await writeOptionalStorageValue(PLAYERS_VERSION_KEY, String(localPlayersVersion));
-      initializationLog(
-        `Игроки: подготовлено ${playersList.length} записей за ${elapsedMilliseconds(playersStartedAt)} мс`
-      );
-      if (canUseNetwork) {
-        afterStartupTasks.push(() => {
-          void effectiveConfigPromise
-            .then(async effectiveConfig => {
-              const currentVersion = await getReferenceVersion('players');
-              const targetVersion = Math.max(currentVersion, getConfiguredReferenceVersion(effectiveConfig, 'players'));
-              if (targetVersion === currentVersion && !(await playerDownloadService.needsPhotoArchiveRefresh())) return;
-              const playerRefreshStartedAt = Date.now();
-              const freshPlayers = await playerDownloadService.refreshPlayersData(targetVersion);
-              await writeOptionalStorageValue(PLAYERS_VERSION_KEY, String(targetVersion));
-              publishReferenceDataUpdate(['players'], { players: targetVersion });
-              initializationLog(
-                `Игроки: фоновое обновление завершено; записей=${freshPlayers.length}, `
-                + `${elapsedMilliseconds(playerRefreshStartedAt)} мс`
-              );
-            })
-            .catch(error => {
-              dataAvailability.markCachedDataUsed('Не удалось обновить данные игроков');
-              console.warn('[Инициализация] Игроки: фоновое обновление отложено:', error);
-            });
-        });
-      }
-      setDynamicStatus(`Загружено игроков ${playersList.length}`);
-      setProgress(70);
+      afterStartupTasks.push(() => {
+        const startedAt = Date.now();
+        void playerDownloadService.getPlayersFromStorage()
+          .then(async players => {
+            initializationLog(
+              `Игроки: локально подготовлено ${players.length} записей за ${elapsedMilliseconds(startedAt)} мс`,
+            );
+            const version = await getReferenceVersion('players');
+            await writeOptionalStorageValue(PLAYERS_VERSION_KEY, String(version));
+          })
+          .catch(error => {
+            console.warn('[Инициализация] Локальный список игроков пока недоступен:', error);
+          })
+          .then(async () => {
+            if (!canUseNetwork) return;
+            const effectiveConfig = await effectiveConfigPromise;
+            const currentVersion = await getReferenceVersion('players');
+            const targetVersion = Math.max(currentVersion, getConfiguredReferenceVersion(effectiveConfig, 'players'));
+            if (targetVersion === currentVersion
+              && !(await playerDownloadService.needsPhotoArchiveRefresh())) return;
+            const refreshStartedAt = Date.now();
+            const freshPlayers = await playerDownloadService.refreshPlayersData(targetVersion);
+            await writeOptionalStorageValue(PLAYERS_VERSION_KEY, String(targetVersion));
+            publishReferenceDataUpdate(['players'], { players: targetVersion });
+            initializationLog(
+              `Игроки: фоновое обновление завершено; записей=${freshPlayers.length}, `
+              + `${elapsedMilliseconds(refreshStartedAt)} мс`
+            );
+          })
+          .catch(error => {
+            dataAvailability.markCachedDataUsed('Не удалось обновить данные игроков');
+            console.warn('[Инициализация] Игроки: фоновое обновление отложено:', error);
+          });
+      });
 
       afterStartupTasks.push(() => {
         const trainingsStartedAt = Date.now();
@@ -744,8 +713,8 @@ function RootLayoutContent() {
       // === Ожидаем завершения загрузки предстоящих игр, если ещё не готово ===
       if (!upcomingGamesFinished && upcomingGamesPromise) {
         const waitStartedAt = Date.now();
-        initializationLog('Основные локальные данные готовы; ожидается только запрос предстоящих игр');
-        setInitializationMessage('Ожидание загрузки предстоящих игр...');
+        initializationLog('Основные данные готовы; читается локальный список предстоящих игр');
+        setInitializationMessage('Чтение сохранённых матчей...');
         setDynamicStatus('Завершение загрузки данных игр...');
         setProgress(95);
         await upcomingGamesPromise;
@@ -755,9 +724,6 @@ function RootLayoutContent() {
       } else {
         initializationLog('Предстоящие игры завершены параллельно; дополнительное ожидание не требуется');
       }
-
-      await messengerUiAssetsPromise;
-
 
       setInitializationMessage('Готово!');
       setProgress(100);

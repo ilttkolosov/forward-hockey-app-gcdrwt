@@ -7,7 +7,6 @@ import {
   downloadAsync,
 } from "expo-file-system/legacy";
 import { loadPlayersFromDatabase } from "../database/repository";
-import type { MessengerSession } from "../features/messenger/types";
 import {
   ensureFreshMessengerSession,
   MESSENGER_API_BASE_URL,
@@ -20,7 +19,7 @@ import {
 } from "./playerDataService";
 import {
   loadMessengerSession,
-  saveMessengerSession,
+  updateMessengerSessionIfCurrent,
 } from "./messengerSession";
 
 const AUTO_AVATAR_MARKER_PREFIX = "forward_messenger_player_avatar_auto_v2:";
@@ -256,16 +255,11 @@ async function saveUploadedAvatar(
 ): Promise<void> {
   const current = await loadMessengerSession();
   if (!current || current.user.id !== expectedUserId) return;
-  const next: MessengerSession = {
-    ...current,
-    user: {
-      ...current.user,
-      player_id: playerId,
-      avatar_url: uploaded.url,
-    },
-  };
-  await AsyncStorage.setItem(markerKey(expectedUserId), String(playerId));
-  await saveMessengerSession(next);
+  const saved = await updateMessengerSessionIfCurrent(current, latest => ({
+    ...latest,
+    user: { ...latest.user, player_id: playerId, avatar_url: uploaded.url },
+  }));
+  if (saved) await AsyncStorage.setItem(markerKey(expectedUserId), String(playerId));
 }
 
 async function reconcile(expectedUserId: string): Promise<void> {

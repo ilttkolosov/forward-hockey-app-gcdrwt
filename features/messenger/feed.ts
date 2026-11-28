@@ -352,22 +352,30 @@ function mergeMessengerMessage(
  * before the authoritative REST window arrives. In that case the later batch
  * contains confirmed rows with lower server sequences. Insert only those
  * missing historical rows before the first higher confirmed sequence instead
- * of appending them after the PUSH bubble. Existing bubbles are never sorted
- * or shuffled, and ordinary live/pending tail messages keep append semantics.
+ * of appending them after the PUSH bubble. Pending rows have no server
+ * sequence, so their position is based on the timestamp of the send attempt.
  */
-function insertEarlierConfirmedMessengerMessage(
+function insertMessengerMessageInOrder(
   messages: MessengerMessage[],
   message: MessengerMessage,
-): boolean {
-  if (message.pending) return false;
-  const insertionIndex = messages.findIndex(
-    (existing) =>
-      !existing.pending &&
-      compareMessengerSequence(message.sequence, existing.sequence) < 0,
+): void {
+  const createdAt = Date.parse(message.created_at);
+  if (message.pending) {
+    const later = messages.findIndex(existing => createdAt < Date.parse(existing.created_at));
+    messages.splice(later < 0 ? messages.length : later, 0, message);
+    return;
+  }
+
+  // Confirmed messages keep server sequence even when a handset's clock is wrong.
+  const higher = messages.findIndex(existing =>
+    !existing.pending && compareMessengerSequence(message.sequence, existing.sequence) < 0,
   );
-  if (insertionIndex < 0) return false;
-  messages.splice(insertionIndex, 0, message);
-  return true;
+  let index = higher < 0 ? messages.length : higher;
+  while (index > 0 && messages[index - 1].pending
+    && createdAt < Date.parse(messages[index - 1].created_at)) {
+    index -= 1;
+  }
+  messages.splice(index, 0, message);
 }
 
 function mergeMessengerMessagesAt(
@@ -384,11 +392,14 @@ function mergeMessengerMessagesAt(
       sameMessengerMessage(existing, nextMessage),
     );
     if (existingIndex >= 0) {
-      merged[existingIndex] = mergeMessengerMessage(
-        merged[existingIndex],
-        nextMessage,
-        protectedReactionIds,
-      );
+      const existing = merged[existingIndex];
+      const updated = mergeMessengerMessage(existing, nextMessage, protectedReactionIds);
+      if (placement === "append" && existing.pending && !updated.pending) {
+        merged.splice(existingIndex, 1);
+        insertMessengerMessageInOrder(merged, updated);
+      } else {
+        merged[existingIndex] = updated;
+      }
       continue;
     }
 
@@ -403,28 +414,17 @@ function mergeMessengerMessagesAt(
       );
     } else {
       const normalized = normalizedMessengerMessage(nextMessage);
-      if (
-        placement === "append" &&
-        insertEarlierConfirmedMessengerMessage(merged, normalized)
-      ) {
-        continue;
-      }
-      added.push(normalized);
+      if (placement === "append") insertMessengerMessageInOrder(merged, normalized);
+      else added.push(normalized);
     }
   }
 
-  return placement === "prepend"
-    ? [...added, ...merged]
-    : [...merged, ...added];
+  return placement === "prepend" ? [...added, ...merged] : merged;
 }
 
 /**
- * Reconciles live, optimistic and server-confirmed messages without changing
- * the position of a bubble that is already rendered. Replacing a pending
- * message with the server copy only updates that row. A sparse PUSH-started
- * window may additionally fill confirmed sequence gaps before the rendered
- * PUSH bubble, because blindly appending that authoritative history is what
- * caused the transient reversed chronology on first entry.
+ * Reconciles a mixed feed. Confirmed rows keep their relative sequence order
+ * and the server decides where an acknowledged pending message belongs.
  */
 export function mergeMessengerMessages(
   current: MessengerMessage[],

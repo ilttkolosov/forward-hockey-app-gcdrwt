@@ -19,6 +19,8 @@ const PLAYER_AVATAR_RECONCILIATION_DELAY_MS = 1_500;
 let memorySession: MessengerSession | null | undefined;
 let memoryPasswordChange: MessengerPasswordChangeRequired | null | undefined;
 let sessionReadPromise: Promise<MessengerSession | null> | null = null;
+let sessionOperation: Promise<unknown> = Promise.resolve();
+let deviceIdPromise: Promise<string> | null = null;
 let playerAvatarReconciliationGeneration = 0;
 let playerAvatarReconciliationModule:
   | Promise<typeof import("./messengerPlayerAvatarReconciliation")>
@@ -140,85 +142,102 @@ export async function hasMessengerSessionMarker(): Promise<boolean> {
   }
 }
 
+function serializeSessionOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const next = sessionOperation.then(operation);
+  sessionOperation = next.catch(() => undefined);
+  return next;
+}
+
+async function readStoredSession(): Promise<MessengerSession | null> {
+  if (memorySession !== undefined) return memorySession;
+  const [primaryValue, recoveryValue] = await Promise.allSettled([
+    readValue(SESSION_KEY),
+    readValue(SESSION_RECOVERY_KEY),
+  ]);
+  const primary = primaryValue.status === "fulfilled" ? parseStoredSession(primaryValue.value) : null;
+  const recovery = recoveryValue.status === "fulfilled" ? parseStoredSession(recoveryValue.value) : null;
+  const parsed = primary && sessionExpiry(primary) > sessionExpiry(recovery)
+    ? primary : recovery ?? primary;
+  if (!parsed) return null;
+
+  memorySession = parsed;
+  schedulePlayerAvatarReconciliation(parsed);
+  await markSessionPresent(parsed.user.id);
+
+  const serialized = JSON.stringify(parsed);
+  try {
+    if (recoveryValue.status === "fulfilled" && recoveryValue.value !== serialized) {
+      await writeValue(SESSION_RECOVERY_KEY, serialized);
+    }
+    if (primaryValue.status === "fulfilled" && primaryValue.value !== serialized) {
+      await writeValue(SESSION_KEY, serialized);
+    }
+  } catch (error) {
+    console.warn("[Messenger] Не удалось восстановить резервную копию сессии:", error);
+  }
+  return parsed;
+}
+
 export async function loadMessengerSession(): Promise<MessengerSession | null> {
   if (memorySession !== undefined) return memorySession;
-  if (sessionReadPromise) return sessionReadPromise;
-
-  sessionReadPromise = (async () => {
-    try {
-      const [primaryValue, recoveryValue] = await Promise.all([
-        readValue(SESSION_KEY),
-        readValue(SESSION_RECOVERY_KEY),
-      ]);
-      const primary = parseStoredSession(primaryValue);
-      const recovery = parseStoredSession(recoveryValue);
-      const parsed =
-        primary && recovery
-          ? sessionExpiry(recovery) >= sessionExpiry(primary)
-            ? recovery
-            : primary
-          : recovery ?? primary;
-
-      if (!parsed) return null;
-
-      memorySession = parsed;
-      schedulePlayerAvatarReconciliation(parsed);
-      void markSessionPresent(parsed.user.id);
-
-      const serialized = JSON.stringify(parsed);
-      try {
-        if (recoveryValue !== serialized) {
-          await writeValue(SESSION_RECOVERY_KEY, serialized);
-        }
-        if (primaryValue !== serialized) {
-          await writeValue(SESSION_KEY, serialized);
-        }
-      } catch (migrationError) {
-        console.warn(
-          "[Messenger] Не удалось восстановить резервную копию сессии:",
-          migrationError,
-        );
-      }
-      return parsed;
-    } catch (error) {
-      console.warn("[Messenger] Не удалось прочитать защищённую сессию:", error);
-      return memorySession ?? null;
-    }
-  })().finally(() => {
+  sessionReadPromise ??= serializeSessionOperation(readStoredSession).finally(() => {
     sessionReadPromise = null;
   });
-
   return sessionReadPromise;
 }
 
-export async function saveMessengerSession(
-  session: MessengerSession,
-): Promise<void> {
+async function persistMessengerSession(session: MessengerSession): Promise<void> {
   const serialized = JSON.stringify(session);
-  // Recovery first: if the OS kills JS after a refresh response, the newest
-  // credential is already durable before the primary copy is replaced.
+  // Write the newest credential to recovery before replacing the primary copy.
   await writeValue(SESSION_RECOVERY_KEY, serialized);
-  await writeValue(SESSION_KEY, serialized);
+  try {
+    await writeValue(SESSION_KEY, serialized);
+  } catch (error) {
+    console.warn("[Messenger] Основная копия сессии будет восстановлена при следующем запуске:", error);
+  }
   await markSessionPresent(session.user.id);
   memorySession = session;
-  listeners.forEach((listener) => listener(session));
+  listeners.forEach(listener => listener(session));
   schedulePlayerAvatarReconciliation(session);
   console.log("[Messenger] Сессия сохранена в защищённом хранилище");
 }
 
-export async function clearMessengerSession(): Promise<void> {
-  try {
-    await Promise.all([
-      writeValue(SESSION_KEY, null),
-      writeValue(SESSION_RECOVERY_KEY, null),
-      markSessionPresent(null),
-    ]);
-  } finally {
-    memorySession = null;
-    schedulePlayerAvatarReconciliation(null);
-    listeners.forEach((listener) => listener(null));
-    console.log("[Messenger] Локальная сессия удалена");
-  }
+export function saveMessengerSession(session: MessengerSession): Promise<void> {
+  return serializeSessionOperation(() => persistMessengerSession(session));
+}
+
+async function deleteMessengerSession(): Promise<void> {
+  const results = await Promise.allSettled([
+    writeValue(SESSION_KEY, null),
+    writeValue(SESSION_RECOVERY_KEY, null),
+    markSessionPresent(null),
+  ]);
+  memorySession = null;
+  schedulePlayerAvatarReconciliation(null);
+  listeners.forEach(listener => listener(null));
+  const failure = results.find(result => result.status === "rejected");
+  if (failure?.status === "rejected") throw failure.reason;
+  console.log("[Messenger] Локальная сессия удалена");
+}
+
+export function clearMessengerSession(): Promise<void> {
+  return serializeSessionOperation(deleteMessengerSession);
+}
+
+/** A delayed request can only update the login it originally used. */
+export function updateMessengerSessionIfCurrent(
+  expected: MessengerSession,
+  update: (current: MessengerSession) => MessengerSession | null,
+): Promise<MessengerSession | null> {
+  return serializeSessionOperation(async () => {
+    const current = await readStoredSession();
+    if (!current || current.user.id !== expected.user.id
+      || current.refresh_token !== expected.refresh_token) return null;
+    const next = update(current);
+    if (!next) await deleteMessengerSession();
+    else if (next !== current) await persistMessengerSession(next);
+    return next;
+  });
 }
 
 export async function loadMessengerPasswordChange(): Promise<MessengerPasswordChangeRequired | null> {
@@ -253,12 +272,18 @@ export async function clearMessengerPasswordChange(): Promise<void> {
   }
 }
 
-export async function getMessengerDeviceId(): Promise<string> {
-  const stored = await AsyncStorage.getItem(DEVICE_ID_KEY);
-  if (stored) return stored;
-  const created = `forward-${Crypto.randomUUID()}`;
-  await AsyncStorage.setItem(DEVICE_ID_KEY, created);
-  return created;
+export function getMessengerDeviceId(): Promise<string> {
+  deviceIdPromise ??= (async () => {
+    const stored = await AsyncStorage.getItem(DEVICE_ID_KEY);
+    if (stored) return stored;
+    const created = `forward-${Crypto.randomUUID()}`;
+    await AsyncStorage.setItem(DEVICE_ID_KEY, created);
+    return created;
+  })().catch(error => {
+    deviceIdPromise = null;
+    throw error;
+  });
+  return deviceIdPromise;
 }
 
 export function subscribeMessengerSession(

@@ -3,6 +3,12 @@ import * as VideoThumbnails from "expo-video-thumbnails";
 import { Platform } from "react-native";
 import type { MessengerUploadFile } from "./messengerAttachmentPicker";
 
+export class MessengerMediaFileMissingError extends Error {
+  constructor() {
+    super("Файл вложения недоступен. Выберите его заново.");
+  }
+}
+
 function directory(clientId: string): string {
   if (!FileSystem.documentDirectory) throw new Error("Хранилище вложений недоступно");
   return `${FileSystem.documentDirectory}messenger-outbox/${encodeURIComponent(clientId)}/`;
@@ -17,11 +23,18 @@ export async function retainMessengerMediaFiles(clientId: string, files: Messeng
     const suffix = file.name.match(/\.[a-z0-9]{1,8}$/i)?.[0] ?? "";
     const uri = `${root}${index}${suffix}`;
     if (!(await FileSystem.getInfoAsync(uri)).exists) {
+      if (file.uri.startsWith("file:") && !(await FileSystem.getInfoAsync(file.uri)).exists) {
+        throw new MessengerMediaFileMissingError();
+      }
       const temporary = uri + ".part";
+      await FileSystem.deleteAsync(temporary, { idempotent: true });
       await FileSystem.copyAsync({ from: file.uri, to: temporary });
       await FileSystem.moveAsync({ from: temporary, to: uri });
     }
-    retained.push({ ...file, uri });
+    const thumbnail_uri = file.thumbnail_uri?.startsWith(file.uri)
+      ? (await FileSystem.getInfoAsync(uri + ".jpg")).exists ? uri + ".jpg" : undefined
+      : file.thumbnail_uri;
+    retained.push({ ...file, uri, thumbnail_uri });
   }
   return retained;
 }

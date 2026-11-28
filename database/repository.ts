@@ -14,6 +14,8 @@ export interface LocalEventQuery {
   season?: string;
   teams?: string;
   f2f?: boolean;
+  newestFirst?: boolean;
+  limit?: number;
 }
 
 interface RawJsonRow {
@@ -597,9 +599,11 @@ export const queryEvents = async (query: LocalEventQuery): Promise<ApiEvent[]> =
     values.push(...teamIds);
   }
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const order = query.newestFirst ? 'DESC' : 'ASC';
+  const limit = query.limit === undefined ? '' : ' LIMIT ?';
   const rows = await db.getAllAsync<RawJsonRow>(
-    `SELECT e.raw_json FROM events e ${where} ORDER BY e.event_date ASC`,
-    values
+    `SELECT e.raw_json FROM events e ${where} ORDER BY e.event_date ${order}${limit}`,
+    query.limit === undefined ? values : [...values, query.limit],
   );
   return parseRows<ApiEvent>(rows);
 };

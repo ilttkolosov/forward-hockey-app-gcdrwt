@@ -1,5 +1,5 @@
 // app/index.tsx
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View,
   Text,
@@ -15,9 +15,11 @@ import { Link } from 'expo-router';
 import { commonStyles, colors } from '../styles/commonStyles';
 import { Game } from '../types';
 import {
-  getFutureGames,
+  getLocalRecentGamesForTeam74,
   getUpcomingGamesMasterData,
   getPastGamesForTeam74,
+  restoreUpcomingGamesMasterData,
+  selectFutureGames,
   subscribeUpcomingGamesUpdates,
 } from '../data/gameData';
 import GameCard from '../components/GameCard';
@@ -30,6 +32,7 @@ import NewsCard from '../components/NewsCard';
 import { useStartupFeature } from '../services/startupConfigRuntime';
 import Icon from '../components/Icon';
 import { subscribeHomeScrollToTop } from '../services/primaryDataRefresh';
+import { waitForAppInteractive } from '../services/appInteractive';
 
 const headerStyles = StyleSheet.create({
   headerContainer: {
@@ -87,7 +90,7 @@ export default function HomeScreen() {
     'players',
     'tournaments',
   ]);
-  const [currentGames, setCurrentGames] = useState<Game[]>([]);
+  const [upcomingSnapshot, setUpcomingSnapshot] = useState<Game[]>([]);
   const [pastGames, setPastGames] = useState<Game[]>([]);
   const [news, setNews] = useState<NewsArticle[]>([]);
   const [newsPage, setNewsPage] = useState(1);
@@ -95,83 +98,79 @@ export default function HomeScreen() {
   const [newsLoadingMore, setNewsLoadingMore] = useState(false);
   const [newsLoading, setNewsLoading] = useState(true);
   const [gamesTab, setGamesTab] = useState(0);
-  const [upcomingGames, setUpcomingGames] = useState<Game[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
-  const loadData = useCallback(async (force = false, showLoading = true) => {
-    void referenceRevision;
+  const upcomingLoad = useRef(0);
+  const pastLoad = useRef(0);
+  const { currentGames, upcomingGames } = useMemo(() => {
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const current = upcomingSnapshot.filter(game => {
+      const date = new Date(game.event_date);
+      const start = new Date(date.getFullYear(), date.getMonth(), date.getDate() - 1);
+      const end = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 2);
+      return now >= start && now < end;
+    });
+    const finishedOutsideToday = (game: Game) => {
+      const date = new Date(game.event_date);
+      return game.status === 'finished' && date.setHours(0, 0, 0, 0) !== today;
+    };
+    current.sort((a, b) => (
+      Number(finishedOutsideToday(a)) - Number(finishedOutsideToday(b))
+      || new Date(a.event_date).getTime() - new Date(b.event_date).getTime()
+    ));
+    return { currentGames: current, upcomingGames: selectFutureGames(upcomingSnapshot, now) };
+  }, [upcomingSnapshot]);
+
+  const loadUpcoming = useCallback(async (force = false) => {
+    const request = ++upcomingLoad.current;
+    const started = Date.now();
     try {
       setError(null);
-      if (!force && showLoading) setLoading(true);
-      const [allUpcoming, upcoming, teamPastGames] = await Promise.all([
-        getUpcomingGamesMasterData(force), // ← получаем ВСЕ игры
-        getFutureGames(force),
-        homeGamesEnabled ? getPastGamesForTeam74(force) : Promise.resolve([]),
-      ]);
-
-      // Фильтруем "текущие" игры по тому же критерию, что и в getCurrentGame
-      const now = new Date();
-      const currentGames = allUpcoming.filter(game => {
-        const gameDate = new Date(game.event_date);
-        const gameDay = new Date(gameDate.getFullYear(), gameDate.getMonth(), gameDate.getDate());
-        const rangeStart = new Date(gameDay);
-        rangeStart.setDate(gameDay.getDate() - 1); // 00:00 дня перед игрой
-        const rangeEnd = new Date(gameDay);
-        rangeEnd.setDate(gameDay.getDate() + 2); // 00:00 через два дня
-        rangeEnd.setMilliseconds(-1); // → 23:59:59.999 следующего дня
-        return now >= rangeStart && now <= rangeEnd;
-      });
-
-      // Завершённые игры прошлых/будущих календарных дней остаются в блоке,
-      // пока попадают в его временное окно, но не должны заслонять актуальные
-      // игры. Завершённая игра за сегодня сохраняет обычную хронологическую
-      // позицию.
-      const todayStart = new Date(
-        now.getFullYear(),
-        now.getMonth(),
-        now.getDate(),
-      ).getTime();
-      const isFinishedOutsideToday = (game: Game) => {
-        if (game.status !== 'finished') return false;
-        const gameDate = new Date(game.event_date);
-        const gameDayStart = new Date(
-          gameDate.getFullYear(),
-          gameDate.getMonth(),
-          gameDate.getDate(),
-        ).getTime();
-        return gameDayStart !== todayStart;
-      };
-      currentGames.sort((a, b) => {
-        const aDeferred = isFinishedOutsideToday(a);
-        const bDeferred = isFinishedOutsideToday(b);
-        if (aDeferred !== bDeferred) return aDeferred ? 1 : -1;
-        return (
-          new Date(a.event_date).getTime() - new Date(b.event_date).getTime()
-        );
-      });
-
-      setCurrentGames(currentGames);
-      setPastGames(teamPastGames
-        .filter(game => (
-          (String(game.homeTeamId) === '74' || String(game.awayTeamId) === '74')
-          && (
-            game.status === 'finished'
-            || new Date(game.event_date).getTime() + 100 * 60 * 1_000 < Date.now()
-          )
-        ))
-        .sort((a, b) => new Date(b.event_date).getTime() - new Date(a.event_date).getTime())
-        .slice(0, 3));
-      setUpcomingGames(upcoming);
-    } catch (err) {
-      console.error('Error loading home screen data:', err);
-      setError('Не удалось обновить данные с сервера.');
+      const games = force
+        ? await getUpcomingGamesMasterData(true)
+        : await restoreUpcomingGamesMasterData();
+      if (request !== upcomingLoad.current) return;
+      setUpcomingSnapshot(games);
+      if (!force) console.log(`[Главный экран] Локальные матчи готовы за ${Date.now() - started} мс; игр=${games.length}`);
+    } catch (error) {
+      console.warn('[Главный экран] Не удалось подготовить матчи:', error);
+      if (request === upcomingLoad.current) setError('Не удалось обновить данные матчей.');
     } finally {
-      if (!force) setLoading(false);
-      setRefreshing(false);
+      if (request === upcomingLoad.current) setLoading(false);
     }
-  }, [homeGamesEnabled, referenceRevision]);
+  }, []);
+
+  const loadPast = useCallback(async (force = false) => {
+    const request = ++pastLoad.current;
+    if (!homeGamesEnabled) return;
+    const showRecent = (games: Game[]) => {
+      if (request !== pastLoad.current) return;
+      const threshold = Date.now() - 100 * 60 * 1_000;
+      const recent = games.filter(game => (
+        (String(game.homeTeamId) === '74' || String(game.awayTeamId) === '74')
+        && (game.status === 'finished' || Date.parse(game.event_date) < threshold)
+      )).sort((a, b) => Date.parse(b.event_date) - Date.parse(a.event_date)).slice(0, 3);
+      if (recent.length) setPastGames(recent);
+    };
+    let local: Game[] = [];
+    try {
+      local = await getLocalRecentGamesForTeam74();
+      showRecent(local);
+    } catch (error) {
+      console.warn('[Главный экран] История матчей временно недоступна в SQLite:', error);
+    }
+    if (request !== pastLoad.current) return;
+    if (!force) {
+      await waitForAppInteractive();
+      if (request !== pastLoad.current) return;
+    }
+    const refreshed = await getPastGamesForTeam74(force);
+    const merged = new Map([...local, ...refreshed].map(game => [game.id, game]));
+    showRecent([...merged.values()]);
+  }, [homeGamesEnabled]);
 
   const loadInitialNews = useCallback(async (force = false) => {
     if (!homeNewsEnabled) {
@@ -206,29 +205,33 @@ export default function HomeScreen() {
   }, [homeNewsEnabled]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    void loadUpcoming();
+    return () => { upcomingLoad.current += 1; };
+  }, [loadUpcoming, referenceRevision]);
+
+  useEffect(() => {
+    void loadPast();
+    return () => { pastLoad.current += 1; };
+  }, [loadPast]);
 
   useEffect(() => {
     void loadInitialNews();
   }, [loadInitialNews]);
 
-  useEffect(() => subscribeUpcomingGamesUpdates(games => {
-    console.log(
-      `[Главный экран] Получен обновлённый фоновый снимок предстоящих игр: ${games.length}`
-    );
-    void loadData(false, false);
-  }), [loadData]);
+  useEffect(() => subscribeUpcomingGamesUpdates(setUpcomingSnapshot), []);
 
   useEffect(() => subscribeHomeScrollToTop(() => {
     scrollViewRef.current?.scrollTo({ y: 0, animated: true });
   }), []);
 
 
-  const onRefresh = () => {
+  const onRefresh = async () => {
     setRefreshing(true);
-    loadData(true);
-    void loadInitialNews(true);
+    try {
+      await Promise.all([loadUpcoming(true), loadPast(true), loadInitialNews(true)]);
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const loadMoreNews = async () => {
@@ -286,7 +289,7 @@ export default function HomeScreen() {
         {warningMessage && (
           <View accessibilityRole="alert" style={warningStyles.container}>
             <Text style={warningStyles.text}>{warningMessage}</Text>
-            <TouchableOpacity onPress={() => loadData()}>
+            <TouchableOpacity onPress={() => void onRefresh()}>
               <Text style={warningStyles.retry}>Повторить обновление</Text>
             </TouchableOpacity>
           </View>
@@ -298,7 +301,7 @@ export default function HomeScreen() {
           </View>
         </View>
 
-        {homeGamesEnabled && currentGames.length > 0 && (
+        {homeGamesEnabled && (currentGames.length > 0 || pastGames.length > 0) && (
           <View style={homeStyles.gamesSection}>
             <SegmentedControl
               values={[`Текущие игры (${currentGames.length})`, 'Прошедшие игры']}

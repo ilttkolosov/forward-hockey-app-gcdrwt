@@ -38,6 +38,7 @@ import {
   loadMessengerPasswordChange,
   saveMessengerSession,
   subscribeMessengerSession,
+  updateMessengerSessionIfCurrent,
 } from "../services/messengerSession";
 import {
   connectMessengerRealtime,
@@ -202,16 +203,20 @@ export function MessengerAuthProvider({ children }: React.PropsWithChildren) {
 
   useEffect(() => {
     let active = true;
+    let sessionChanged = false;
+    const showSession = (next: MessengerSession) => {
+      setSession(next);
+      setPasswordChange(null);
+      setStatus("authenticated");
+      void prepareMessengerAliases(next.user.id).catch(error => {
+        console.warn("[Messenger] Локальные имена чатов временно недоступны:", error);
+      });
+    };
     const unsubscribe = subscribeMessengerSession((nextSession) => {
       if (!active) return;
-      if (nextSession) {
-        void prepareMessengerAliases(nextSession.user.id).then(() => {
-          if (!active) return;
-          setSession(nextSession);
-          setPasswordChange(null);
-          setStatus("authenticated");
-        });
-      } else {
+      sessionChanged = true;
+      if (nextSession) showSession(nextSession);
+      else {
         clearMessengerAliases();
         setSession(null);
         setStatus((current) =>
@@ -223,47 +228,41 @@ export function MessengerAuthProvider({ children }: React.PropsWithChildren) {
       loadPersistedMessengerSession(),
       loadMessengerPasswordChange(),
     ]).then(async ([stored, pendingPasswordChange]) => {
-      if (!active) return;
+      if (!active || sessionChanged) return;
       if (stored) {
-        await prepareMessengerAliases(stored.user.id);
-        if (!active) return;
-        setSession(stored);
-        setPasswordChange(null);
-        setStatus("authenticated");
+        showSession(stored);
         if (pendingPasswordChange) await clearMessengerPasswordChange();
         try {
           await waitForAppInteractive();
-          if (!active) return;
+          if (!active || sessionChanged) return;
           const user = await getMessengerMe();
-          const current = (await loadMessengerSession()) || stored;
-          await saveMessengerSession({ ...current, user });
+          if (!active || user.id !== stored.user.id) return;
+          await updateMessengerSessionIfCurrent(stored, current =>
+            JSON.stringify(current.user) === JSON.stringify(user) ? current : { ...current, user },
+          );
         } catch (error) {
           console.warn("[Messenger] Фоновая проверка сессии отложена:", error);
         }
         return;
       }
-      if (await hasMessengerSessionMarker()) {
+      const knownSession = await hasMessengerSessionMarker();
+      if (!active || sessionChanged) return;
+      if (knownSession) {
         setStatus("loading");
-        const retry = async () => {
-          while (active) {
-            await new Promise((resolve) => setTimeout(resolve, 5_000));
-            const restored = await loadMessengerSession();
-            if (!active || !restored) continue;
-            await prepareMessengerAliases(restored.user.id);
-            if (!active) return;
-            setSession(restored);
-            setPasswordChange(null);
-            setStatus("authenticated");
+        while (active && !sessionChanged) {
+          await new Promise(resolve => setTimeout(resolve, 5_000));
+          if (!active || sessionChanged) return;
+          const restored = await loadMessengerSession();
+          if (!active || sessionChanged) return;
+          if (restored) {
+            showSession(restored);
             return;
           }
-        };
-        void retry();
+        }
         return;
       }
       setPasswordChange(pendingPasswordChange);
-      setStatus(
-        pendingPasswordChange ? "password_change_required" : "unauthenticated",
-      );
+      setStatus(pendingPasswordChange ? "password_change_required" : "unauthenticated");
     });
     return () => {
       active = false;
@@ -570,13 +569,10 @@ export function MessengerAuthProvider({ children }: React.PropsWithChildren) {
   }, []);
 
   const refreshUser = useCallback(async () => {
+    const expected = await ensureFreshMessengerSession();
     const user = await getMessengerMe();
-    const current = await loadMessengerSession();
-    if (!current) return;
-    const next = { ...current, user };
-    await saveMessengerSession(next);
-    setSession(next);
-    setStatus("authenticated");
+    if (user.id !== expected.user.id) return;
+    await updateMessengerSessionIfCurrent(expected, current => ({ ...current, user }));
   }, []);
 
   const value = useMemo<MessengerAuthContextValue>(

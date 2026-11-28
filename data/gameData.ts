@@ -613,6 +613,20 @@ export async function getGames(params: GetGamesParams): Promise<Game[]> {
 // Кэш для прошедших игр Динамо-Форвард
 let pastGamesForTeam74Cache: { data: Game[]; timestamp: number } | null = null;
 
+/** Reads the home-screen history without calling the API or converting the full archive. */
+export async function getLocalRecentGamesForTeam74(): Promise<Game[]> {
+  const [, events] = await Promise.all([
+    Promise.all([loadLeagues(), loadSeasons(), loadVenues(), loadTeams()]),
+    queryEvents({
+      teams: '74',
+      date_to: new Date().toISOString().slice(0, 10),
+      newestFirst: true,
+      limit: 20,
+    }),
+  ]);
+  return Promise.all(events.map(convertApiEventToGame));
+}
+
 /**
  * Получает прошедшие игры ТОЛЬКО для команды 74 (Динамо-Форвард) за последние 3 года
  */
@@ -798,8 +812,7 @@ export function subscribeUpcomingGamesUpdates(listener: UpcomingGamesListener): 
 
 /**
  * Восстанавливает последний успешный список до запуска сетевого обновления.
- * При отсутствии сохранённого списка создаёт допустимый пустой снимок, чтобы
- * медленная сеть не удерживала splash-screen и главный экран.
+ * При отсутствии сохранённого списка читает ранее загруженные матчи SQLite.
  */
 export async function restoreUpcomingGamesMasterData(): Promise<Game[]> {
   if (upcomingGamesMasterCache) return upcomingGamesMasterCache.data;
@@ -818,18 +831,23 @@ export async function restoreUpcomingGamesMasterData(): Promise<Game[]> {
 
   if (persistent) {
     const data = sortUpcomingGames(await hydrateGamesLogos(persistent.data));
-    upcomingGamesMasterCache = { data, timestamp: persistent.savedAt };
-    gamesCache[cacheKey] = { data, timestamp: persistent.savedAt };
+    upcomingGamesMasterCache ??= { data, timestamp: persistent.savedAt };
+    gamesCache[cacheKey] = upcomingGamesMasterCache;
     console.log(
       `[Предстоящие игры] Восстановлен локальный снимок: ${data.length}, `
       + `возраст=${Math.max(0, Math.round((Date.now() - persistent.savedAt) / 1000))} сек.`
     );
-    return data;
+    return upcomingGamesMasterCache.data;
   }
 
-  upcomingGamesMasterCache = { data: [], timestamp: 0 };
-  console.log('[Предстоящие игры] Локальный снимок отсутствует; используется пустой список до ответа сети');
-  return [];
+  const [, localEvents] = await Promise.all([
+    Promise.all([loadLeagues(), loadSeasons(), loadVenues(), loadTeams()]),
+    queryEvents(params),
+  ]);
+  const data = sortUpcomingGames(await Promise.all(localEvents.map(convertApiEventToGame)));
+  upcomingGamesMasterCache ??= { data, timestamp: 0 };
+  console.log(`[Предстоящие игры] Из SQLite восстановлено матчей: ${data.length}`);
+  return upcomingGamesMasterCache.data;
 }
 
 /**
@@ -996,37 +1014,21 @@ export async function getFutureGames(forceRefresh = false): Promise<Game[]> {
       return [];
     }
 
-    const now = new Date();
-
-    // Фильтруем: оставляем ТОЛЬКО те игры, которые НЕ являются "текущими"
-    const filteredGames = allUpcomingGames.filter(game => {
-      const gameDate = new Date(game.event_date);
-      // Нормализуем gameDate к 00:00 дня игры
-      const gameDay = new Date(gameDate.getFullYear(), gameDate.getMonth(), gameDate.getDate());
-
-      // Диапазон "актуальности" игры: с 00:00 предыдущего дня по 23:59 следующего дня
-      const rangeStart = new Date(gameDay);
-      rangeStart.setDate(gameDay.getDate() - 1); // 00:00 дня перед игрой
-
-      const rangeEnd = new Date(gameDay);
-      rangeEnd.setDate(gameDay.getDate() + 2); // 00:00 через два дня
-      rangeEnd.setMilliseconds(-1); // → 23:59:59.999 следующего дня
-
-      // Если текущая дата НЕ попадает в этот диапазон, игра идёт в "Ближайшие"
-      return !(now >= rangeStart && now <= rangeEnd);
-    });
-
-    // Сортируем по дате (ближайшие первыми)
-    filteredGames.sort((a, b) => new Date(a.event_date).getTime() - new Date(b.event_date).getTime());
-
-    // Берём первые 5
-    const futureGames = filteredGames.slice(0, 5);
-    console.log(`Loaded ${futureGames.length} future games (after excluding current)`);
-    return futureGames;
+    return selectFutureGames(allUpcomingGames);
   } catch (error) {
     console.error('Error loading future games from master data:', error);
     return [];
   }
+}
+
+export function selectFutureGames(games: Game[], now = new Date()): Game[] {
+  return games.filter(game => {
+    const gameDate = new Date(game.event_date);
+    const start = new Date(gameDate.getFullYear(), gameDate.getMonth(), gameDate.getDate() - 1);
+    const end = new Date(gameDate.getFullYear(), gameDate.getMonth(), gameDate.getDate() + 2);
+    return now < start || now >= end;
+  }).sort((a, b) => new Date(a.event_date).getTime() - new Date(b.event_date).getTime())
+    .slice(0, 5);
 }
 
 /**
