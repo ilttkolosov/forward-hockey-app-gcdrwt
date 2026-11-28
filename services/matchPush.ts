@@ -7,20 +7,13 @@ import { getProjectExpoPushToken, messengerNotificationPermissionGranted } from 
 import { remotePushNotificationsSupported } from './runtimeEnvironment';
 import { getActiveStartupConfig, getConfiguredApiUrl } from './startupConfigRuntime';
 import { fetchTournamentConfig, getCachedTournamentConfig } from './tournamentsApi';
+import { defaultMatchPushSelection, matchPushSubscriptions, readMatchPushSelection, type MatchPushSelection } from './matchPushPreferences';
 
 const SELECTION_KEY = 'match_push_subscriptions';
 const TOKEN_KEY = 'expo_push_token';
-const FORWARD_TEAM = '74';
-const ALL_MATCHES = 'matches:all';
-const SELECTED_TEAMS = 'matches:teams';
 
 export const MATCH_PUSH_ENABLED_KEY = 'push_notifications_enabled';
 export const MATCH_PUSH_CHANNEL = 'match-scores';
-
-export type MatchPushSelection =
-  | { mode: 'forward' }
-  | { mode: 'all' }
-  | { mode: 'teams'; teamIds: string[] };
 
 export type MatchPushTeam = { id: string; name: string };
 
@@ -29,34 +22,6 @@ type SubscriptionResponse = {
   message?: string;
   data?: { is_subscribed?: boolean; subscriptions?: unknown };
 };
-
-const defaultSelection: MatchPushSelection = { mode: 'forward' };
-
-function teamIds(values: unknown): string[] {
-  return Array.isArray(values)
-    ? [...new Set(values.filter((id): id is string => typeof id === 'string' && /^[1-9]\d*$/.test(id)))]
-    : [];
-}
-
-export function readMatchPushSelection(subscriptions: unknown): MatchPushSelection | null {
-  if (!Array.isArray(subscriptions)) return null;
-  if (subscriptions.includes(ALL_MATCHES)) return { mode: 'all' };
-  const ids = teamIds(subscriptions.flatMap(value => {
-    const match = typeof value === 'string' ? /^team:([1-9]\d*)$/.exec(value) : null;
-    return match ? [match[1]] : [];
-  }));
-  if (ids.length === 1 && ids[0] === FORWARD_TEAM && !subscriptions.includes(SELECTED_TEAMS)) {
-    return defaultSelection;
-  }
-  return ids.length ? { mode: 'teams', teamIds: ids } : null;
-}
-
-export function matchPushSubscriptions(selection: MatchPushSelection): string[] {
-  if (selection.mode === 'all') return [ALL_MATCHES];
-  if (selection.mode === 'forward') return [`team:${FORWARD_TEAM}`];
-  const ids = teamIds(selection.teamIds);
-  return ids.length ? [SELECTED_TEAMS, ...ids.map(id => `team:${id}`)] : [];
-}
 
 async function request(
   path: '/push-token' | '/push-subscription',
@@ -78,9 +43,9 @@ async function request(
 async function readLocalSelection(): Promise<MatchPushSelection> {
   try {
     const stored = await AsyncStorage.getItem(SELECTION_KEY);
-    return readMatchPushSelection(stored ? JSON.parse(stored) : null) ?? defaultSelection;
+    return readMatchPushSelection(stored ? JSON.parse(stored) : null) ?? defaultMatchPushSelection;
   } catch {
-    return defaultSelection;
+    return defaultMatchPushSelection;
   }
 }
 
