@@ -146,10 +146,10 @@ const initializeTournamentsInBackground = async (
   canUseNetwork: boolean
 ) => {
   const startedAt = Date.now();
-  const allTournaments = [...(config.tournamentsNow || []), ...(config.tournamentsPast || [])];
+  const currentTournaments = config.tournamentsNow || [];
   const targetVersion = getConfiguredTournamentVersion(config);
   initializationLog(
-    `Проверка ${allTournaments.length} турнирных таблиц запущена; целевая версия=${targetVersion}`
+    `Проверка ${currentTournaments.length} таблиц текущих турниров запущена; целевая версия=${targetVersion}`
   );
   try {
     await saveTournamentCatalog(
@@ -177,25 +177,23 @@ const initializeTournamentsInBackground = async (
     );
 
     const result = await synchronizeTournamentConfigs(
-      allTournaments.map(tournament => tournament.tournament_ID),
+      currentTournaments.map(tournament => tournament.tournament_ID),
       targetVersion,
       canUseNetwork
     );
-    let currentTournamentUpdated = Boolean(
-      currentTournamentNeedsVersionSync
-      && canUseNetwork
-      && !result.failed.includes(currentTournamentId)
-    );
+    let tablesUpdated = result.updated > 0;
 
     // При совпадающей версии общая синхронизация намеренно не обращается к
     // серверу. Для первого текущего турнира выполняем один контрольный запрос,
     // чтобы изменения строк таблицы не ждали увеличения общей версии.
-    if (currentTournamentId && canUseNetwork && !currentTournamentNeedsVersionSync) {
+    const generatedAt = Date.parse(currentTournamentConfig?.generated_at ?? '');
+    const tableStale = !Number.isFinite(generatedAt) || Date.now() - generatedAt >= 5 * 60_000;
+    if (currentTournamentId && canUseNetwork && !currentTournamentNeedsVersionSync && tableStale) {
       const refresh = refreshCurrentTournamentTable(config, 'startup');
       if (refresh) {
         try {
           await refresh;
-          currentTournamentUpdated = true;
+          tablesUpdated = true;
           initializationLog(
             `Таблица текущего турнира ${currentTournamentId} проверена одним сетевым запросом`
           );
@@ -208,7 +206,7 @@ const initializeTournamentsInBackground = async (
         }
       }
     }
-    if (currentTournamentUpdated) {
+    if (tablesUpdated) {
       publishReferenceDataUpdate(
         ['tournaments'],
         { tournaments: targetVersion },
