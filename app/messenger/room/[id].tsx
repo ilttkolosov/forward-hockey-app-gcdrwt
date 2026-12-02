@@ -1471,6 +1471,9 @@ export default function MessengerRoomScreen() {
   const editingMessageRef = useRef<MessengerMessage | null>(null);
   const refreshRunning = useRef(false);
   const olderMessagesLoading = useRef(false);
+  const exhaustedOlderHistory = useRef<{ roomId: string; cursor: string } | null>(
+    null,
+  );
   const olderPageTriggerArmed = useRef(true);
   const feedManuallyNavigated = useRef(false);
   const newerCachedMessagesLoading = useRef(false);
@@ -1626,6 +1629,7 @@ export default function MessengerRoomScreen() {
 
   const beginManualFeedNavigation = useCallback(() => {
     feedManuallyNavigated.current = true;
+    olderPageTriggerArmed.current = true;
     followSentMessage.current = null;
     nearLatest.current = false;
     keyboardScrollPending.current = false;
@@ -2112,7 +2116,13 @@ export default function MessengerRoomScreen() {
         roomId,
         oldest.sequence,
         20,
-      );
+      ).catch((error) => {
+        messengerLog("warn", "room.history.cache_read_failed", {
+          room_id: roomId,
+          message: messengerErrorMessage(error),
+        });
+        return [];
+      });
       if (cached.length) {
         setMessages((current) =>
           prependMessengerMessages(
@@ -2145,14 +2155,16 @@ export default function MessengerRoomScreen() {
           );
         return;
       }
-      if (await isMessengerRoomHistoryComplete(db, roomId)) return;
+      const exhausted = exhaustedOlderHistory.current;
+      if (exhausted?.roomId === roomId && exhausted.cursor === oldest.sequence) {
+        return;
+      }
       const remote = await getMessengerMessages(roomId, {
         cursor: oldest.sequence,
         direction: "before",
         limit: 20,
       });
       if (remote.items.length) {
-        await cacheMessengerMessages(db, remote.items);
         setMessages((current) =>
           prependMessengerMessages(
             current,
@@ -2161,8 +2173,22 @@ export default function MessengerRoomScreen() {
           ),
         );
       }
-      if (!remote.page.has_more) {
-        await markMessengerRoomHistoryComplete(db, roomId);
+      if (!remote.page.has_more || !remote.items.length) {
+        exhaustedOlderHistory.current = {
+          roomId,
+          cursor: remote.page.oldest_sequence ?? oldest.sequence,
+        };
+      }
+      try {
+        if (remote.items.length) await cacheMessengerMessages(db, remote.items);
+        if (!remote.page.has_more) {
+          await markMessengerRoomHistoryComplete(db, roomId);
+        }
+      } catch (error) {
+        messengerLog("warn", "room.history.cache_write_failed", {
+          room_id: roomId,
+          message: messengerErrorMessage(error),
+        });
       }
     } catch (error) {
       messengerLog("warn", "room.history.page_failed", {
@@ -3136,6 +3162,31 @@ export default function MessengerRoomScreen() {
     [db, roomId],
   );
 
+  const requestOlderHistory = useCallback(() => {
+    if (
+      !listReady ||
+      !feedManuallyNavigated.current ||
+      messageNavigationTarget.current ||
+      pendingInitialPosition.current ||
+      !olderPageTriggerArmed.current ||
+      olderMessagesLoading.current
+    ) {
+      return;
+    }
+    olderPageTriggerArmed.current = false;
+    if (authorFilter && filterCursor) {
+      void loadFilteredAuthorMessages(authorFilter, filterCursor);
+    } else if (!authorFilter) {
+      void loadOlderMessages();
+    }
+  }, [
+    authorFilter,
+    filterCursor,
+    listReady,
+    loadFilteredAuthorMessages,
+    loadOlderMessages,
+  ]);
+
   const handleListScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const { contentOffset, contentSize, layoutMeasurement } =
@@ -3176,21 +3227,7 @@ export default function MessengerRoomScreen() {
       if (contentOffset.y > olderPageRearmOffset) {
         olderPageTriggerArmed.current = true;
       }
-      if (
-        listReady &&
-        feedManuallyNavigated.current &&
-        !messageNavigationTarget.current &&
-        !pendingInitialPosition.current &&
-        olderPageTriggerArmed.current &&
-        contentOffset.y <= olderPagePrefetchOffset
-      ) {
-        olderPageTriggerArmed.current = false;
-        if (authorFilter && filterCursor) {
-          void loadFilteredAuthorMessages(authorFilter, filterCursor);
-        } else if (!authorFilter) {
-          void loadOlderMessages();
-        }
-      }
+      if (contentOffset.y <= olderPagePrefetchOffset) requestOlderHistory();
       if (
         !pendingInitialPosition.current &&
         !messageNavigationTarget.current &&
@@ -3201,11 +3238,9 @@ export default function MessengerRoomScreen() {
     },
     [
       authorFilter,
-      filterCursor,
-      loadFilteredAuthorMessages,
       loadNewerMessages,
-      loadOlderMessages,
       listReady,
+      requestOlderHistory,
       resetPinSelection,
     ],
   );
@@ -5340,6 +5375,9 @@ export default function MessengerRoomScreen() {
             }
             onScroll={handleListScroll}
             onScrollBeginDrag={() => { pinUserScroll.current = true; cancelMessageNavigation(); beginManualFeedNavigation(); }}
+            onScrollEndDrag={(event) => {
+              if (event.nativeEvent.contentOffset.y <= 4) requestOlderHistory();
+            }}
             scrollEventThrottle={80}
             onScrollToIndexFailed={handleScrollToIndexFailed}
             viewabilityConfigCallbackPairs={messageViewabilityPairs}
