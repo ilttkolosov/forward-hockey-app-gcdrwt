@@ -27,7 +27,7 @@ import { WebView } from 'react-native-webview';
 import { Game } from '../../types';
 import { getCachedGameById, getVenueById, getGames, gameDetailsCache, refreshGameDetails } from '../../data/gameData';
 import { apiService } from '../../services/apiService';
-import { hasMatchOutcome, hasMatchProtocol, matchPhaseForGame, needsMatchDetails, parseForwardKickoff, type MatchSnapshot } from '../../services/matchState';
+import { hasMatchOutcome, hasMatchProtocol, matchPhaseForGame, matchPollInterval, needsMatchDetails, parseForwardKickoff, type MatchSnapshot } from '../../services/matchState';
 import { matchPushEventId } from '../../services/matchPush';
 import { remotePushNotificationsSupported } from '../../services/runtimeEnvironment';
 import { colors, commonStyles } from '../../styles/commonStyles';
@@ -839,6 +839,7 @@ export default function GameDetailsScreen() {
     let initialized = false;
     let loadedDetails = false;
     let inFlight: Promise<void> | null = null;
+    let lastSnapshotRequestedAt = 0;
     let game = latestGameRef.current?.id === id ? latestGameRef.current : null;
     let recentSnapshot = latestSnapshotRef.current?.id === id ? latestSnapshotRef.current.data : null;
     let legacyRevision: string | null = recentSnapshot?.live?.protocolRevision ?? null;
@@ -868,6 +869,7 @@ export default function GameDetailsScreen() {
             if (game) showGame(game);
           }
 
+          lastSnapshotRequestedAt = Date.now();
           const next = await apiService.fetchMatchSnapshot(id).catch(() => null);
           if (!active) return;
           const legacyFinal = next && !next.state && !next.live && recentSnapshot?.live;
@@ -917,10 +919,9 @@ export default function GameDetailsScreen() {
       }) : null;
     const interval = liveScoresEnabled ? setInterval(() => {
       if (AppState.currentState !== 'active' || !game) return;
-      const state = recentSnapshot?.state ?? game.matchState;
-      const kickoff = state ? state.startsAt : parseForwardKickoff(game.event_date);
-      const elapsed = kickoff === null ? null : Date.now() - kickoff;
-      if (elapsed === null ? state?.status === 'live' : elapsed >= -5 * 60_000 && elapsed <= 3 * 60 * 60_000) {
+      const now = Date.now();
+      const delay = matchPollInterval(game, recentSnapshot, now);
+      if (delay !== null && now - lastSnapshotRequestedAt >= delay) {
         void sync();
       }
     }, 15_000) : null;

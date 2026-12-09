@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { hasMatchOutcome, matchPhaseForGame, needsMatchDetails, parseForwardKickoff, readMatchSnapshot } from '../services/matchState.ts';
+import { hasMatchOutcome, matchPhaseForGame, matchPollInterval, needsMatchDetails, parseForwardKickoff, readMatchSnapshot } from '../services/matchState.ts';
 
 const kickoff = Date.parse('2026-11-28T13:30:00Z');
 const game = { event_date: '2026-11-28 16:30:00', protocol: { maintime: '60', events: [] } };
@@ -35,4 +35,12 @@ assert.deepEqual(live.state.periods[0], [1, 2]);
 const legacy = readMatchSnapshot({ data: { score: [0, 0], periods: [] } });
 assert.equal(matchPhaseForGame(game, legacy), 'live');
 assert.equal(readMatchSnapshot({ match_state: { status: 'finished', revision: 'invalid' } }).state, null);
+assert.equal(matchPollInterval(game, scheduled, kickoff - 6 * 60_000), null);
+assert.equal(matchPollInterval(game, scheduled, kickoff - 5 * 60_000), 60_000);
+assert.equal(matchPollInterval(game, live, kickoff + 60_000), 15_000);
+assert.equal(matchPollInterval(game, legacy, kickoff + 60_000), 15_000);
+assert.equal(matchPollInterval(game, live, kickoff + 3 * 60 * 60_000 + 1), null);
+assert.equal(matchPollInterval(game, final, kickoff + 60_000), 60_000);
+assert.equal(matchPollInterval({ ...game, matchState: final.state }, final, kickoff + 60_000), null);
+assert.equal(matchPollInterval(outcome, null, kickoff + 60_000), null);
 console.log('Match status and protocol refresh checks passed.');
