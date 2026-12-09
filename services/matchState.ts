@@ -82,3 +82,18 @@ export function needsMatchDetails(game: CachedMatch | null, snapshot: MatchSnaps
   if (snapshot?.state) return snapshot.state.revision !== game.matchState?.revision;
   return !requested && !game.matchState && !hasMatchProtocol(game.protocol);
 }
+
+export function matchPollInterval(game: CachedMatch, snapshot: MatchSnapshot | null, now = Date.now()): number | null {
+  const state = snapshot?.state ?? game.matchState;
+  const startsAt = state ? state.startsAt : parseForwardKickoff(game.event_date);
+  const elapsed = startsAt === null ? null : now - startsAt;
+  if (elapsed !== null && (elapsed < -5 * 60_000 || elapsed > 3 * 60 * 60_000)) return null;
+
+  if (state?.status === 'finished') {
+    // Retry an incomplete final refresh, including the final protocol, at a lower rate.
+    return snapshot?.state && needsMatchDetails(game, snapshot, true) ? 60_000 : null;
+  }
+  if (state?.status === 'live' || snapshot?.live) return 15_000;
+  if (elapsed === null || (!state && hasMatchOutcome(game, now))) return null;
+  return 60_000;
+}
