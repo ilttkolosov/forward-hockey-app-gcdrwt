@@ -462,6 +462,7 @@ export const replaceSeasons = async (items: ApiSeason[], version: number): Promi
 };
 
 export const PLAYER_DISTRIBUTION_RECEIPT = 'player_distribution_sha256';
+export const PLAYER_METRICS_SYNC_RECEIPT = 'player_metrics_refresh_v1';
 
 export const mergePlayerDirectory = async (
   items: DatabasePlayer[],
@@ -485,10 +486,16 @@ export const mergePlayerDirectory = async (
       await tx.runAsync(
         `INSERT INTO players
           (id, name, nationality, number, position, birth_date, metrics_json, photo_url, updated_at, raw_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           metrics_json = excluded.metrics_json,
+           raw_json = json_set(players.raw_json, '$.metrics', json(excluded.metrics_json)),
+           updated_at = excluded.updated_at
+         WHERE ?`,
         String(item.id), item.name || '', item.nationality || '', item.number ?? null,
         item.position || '', item.birth_date || '', JSON.stringify(item.metrics || {}),
-        item.photo_url || '', nowIso(), JSON.stringify(item)
+        item.photo_url || '', nowIso(), JSON.stringify(item),
+        !distribution && item.metrics != null ? 1 : 0
       );
     }
     const archiveTime = distribution ? Date.parse(distribution.generatedAt) : 0;
@@ -504,6 +511,11 @@ export const mergePlayerDirectory = async (
       await tx.runAsync(
         'INSERT INTO metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
         PLAYER_DISTRIBUTION_RECEIPT, distribution.sha256,
+      );
+    } else {
+      await tx.runAsync(
+        'INSERT OR IGNORE INTO metadata (key, value) VALUES (?, ?)',
+        PLAYER_METRICS_SYNC_RECEIPT, '1',
       );
     }
   });

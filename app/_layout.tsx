@@ -634,6 +634,7 @@ function RootLayoutContent() {
             const currentVersion = await getReferenceVersion('players');
             const targetVersion = Math.max(currentVersion, getConfiguredReferenceVersion(effectiveConfig, 'players'));
             if (targetVersion === currentVersion
+              && !(await playerDownloadService.needsMetricsRefresh())
               && !(await playerDownloadService.needsPhotoArchiveRefresh())) return;
             const refreshStartedAt = Date.now();
             const freshPlayers = await playerDownloadService.refreshPlayersData(targetVersion);

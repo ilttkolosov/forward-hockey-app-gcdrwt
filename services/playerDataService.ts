@@ -28,6 +28,7 @@ import {
   loadPlayersFromDatabase,
   mergePlayerDirectory,
   PLAYER_DISTRIBUTION_RECEIPT,
+  PLAYER_METRICS_SYNC_RECEIPT,
   type DatabasePlayer,
 } from '../database/repository';
 import { replaceMessengerPlayerNumbers } from '../features/messenger/playerIdentity';
@@ -352,6 +353,10 @@ export class PlayerDownloadSystem {
       console.warn('[Игроки] Встроенный справочник пока не установлен:', error);
     });
     await this.distributionInstall;
+  }
+
+  async needsMetricsRefresh(): Promise<boolean> {
+    return (await getMetadata(PLAYER_METRICS_SYNC_RECEIPT)) === null;
   }
 
   private async installBundledPhotos(): Promise<void> {
